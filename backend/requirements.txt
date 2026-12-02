@@ -1,0 +1,8 @@
+fastapi>=0.115,<1
+uvicorn>=0.34,<1
+python-multipart>=0.0.22,<1
+pypdf>=6,<8
+pypdfium2>=4.30,<6
+Pillow>=11,<13
+PyMySQL[rsa]>=1.1,<2
+python-dotenv>=1,<2

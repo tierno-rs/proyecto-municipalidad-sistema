@@ -1,0 +1,15 @@
+node_modules/
+.npm-cache/
+dist/
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.local
+backend/data/
+.firebase/
+firebase-debug.log
+tmp/
+
+frontend/playwright-report/
+frontend/test-results/

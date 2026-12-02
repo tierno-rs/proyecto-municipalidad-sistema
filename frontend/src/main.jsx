@@ -1,0 +1,1035 @@
+import ProteccionInterfaz from './ProteccionInterfaz';
+import Avance from './Avance';
+import Expedientes from './Operaciones';
+import React, { useEffect, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import './styles.css';
+import './ux.css';
+import { Gestion, Historial, CargasServidor } from './Gestion';
+import NombreDocumento from './NombreDocumento';
+import { PanelIA, AsistenteArchivo } from './Inteligencia';
+
+const tipos = ['Carta', 'Memorando múltiple', 'Memorando', 'Informe', 'Oficio', 'Resolución', 'Acuerdo', 'Contrato', 'Otro'];
+const seccionesDocumentales = [
+  ['Correspondencia', [['Carta', 'Cartas'], ['Oficio', 'Oficios'], ['Memorando', 'Memorandos'], ['Memorando múltiple', 'Memorandos múltiples']]],
+  ['Decisiones y resoluciones', [['Acuerdo', 'Acuerdos'], ['Resolución', 'Resoluciones']]],
+  ['Informes y contratos', [['Informe', 'Informes'], ['Contrato', 'Contratos']]],
+];
+const etiquetasCarpeta = new Map([...seccionesDocumentales.flatMap(([, carpetas]) => carpetas), ['Otro', 'Otros documentos']]);
+const movimientos = ['Recibido', 'Emitido'];
+const pantallas = [
+  ['inicio', 'Inicio', 'dashboard'],
+  ['carga', 'Carga y revisión', 'upload_file'],
+  ['avance', 'Avance', 'bar_chart'],
+  ['expedientes', 'Expedientes', 'folder_special'],
+  ['asistente', 'Consultar con IA', 'auto_awesome'],
+];
+const campos = [
+  ['tipo', 'Tipo documental', tipos], ['numero', 'Número'], ['anio', 'Año'],
+  ['siglas', 'Siglas'], ['fecha', 'Fecha'], ['movimiento', 'Movimiento', movimientos],
+  ['remitente', 'Remitente'], ['destinatario', 'Destinatario'],
+  ['presentado_por', 'Presentado por'], ['ubicacion_fisica', 'Ubicación física'],
+  ['asunto', 'Asunto'],
+];
+const requeridos = ['tipo', 'numero', 'anio', 'asunto', 'movimiento'];
+const filtrosIniciales = { q: '', numero: '', rol: '', anio: '', tipo: '', movimiento: '' };
+const nombre = doc => doc.nombre || doc.original;
+const ruta = niveles => ['Archivo de Gerencia', ...niveles].join(' / ');
+
+function permitirSalida() { return window.dispatchEvent(new Event('archivo-salir', { cancelable: true })); }
+
+async function api(path, options = {}) {
+  const headers = new Headers(options.headers);
+  const response = await fetch('/api' + path, { ...options, headers, credentials: 'same-origin' });
+  if (!response.ok) {
+    if (response.status === 401 && !path.startsWith('/auth/')) window.dispatchEvent(new Event('sesion-vencida'));
+    const data = await response.json().catch(() => ({}));
+    const error = new Error(typeof data.detail === 'string' ? data.detail :
+      data.detail?.map(item => item.loc.at(-1) + ': ' + item.msg).join(' · ') ||
+      'No se pudo completar la operación (' + response.status + ').');
+    error.status = response.status;
+    throw error;
+  }
+  return response.headers.get('content-type')?.startsWith('application/pdf') ? response.blob() : response.json();
+}
+
+function Login({ alIngresar }) {
+  const [error, setError] = useState('');
+  const [aviso, setAviso] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [visible, setVisible] = useState(false);
+  const [recuperar, setRecuperar] = useState(false);
+  const formulario = useRef(null);
+  function cambiarModo(nuevaRecuperacion = false) {
+    formulario.current?.reset();
+    setRecuperar(nuevaRecuperacion);
+    setVisible(false);
+    setError('');
+    setAviso('');
+  }
+  async function ingresar(event) {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    setError('');
+    setAviso('');
+    setBusy(true);
+    try {
+      const correo = String(data.get('email')).trim();
+      if (recuperar) {
+        setAviso('Comunícate con el administrador del archivo para restablecer tu contraseña.');
+      } else {
+        const usuario = await api('/auth/ingresar', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ correo, clave: data.get('password'), recordar: Boolean(data.get('recordar')) }),
+        });
+        alIngresar(usuario);
+      }
+    }
+    catch (err) {
+      setError(err.message || 'No se pudo conectar con el servidor. Inténtalo nuevamente.');
+    }
+    finally { setBusy(false); }
+  }
+  return <section className="acceso">
+    <aside className="acceso-identidad">
+      <span className="acceso-entidad">GESTIÓN DOCUMENTAL</span>
+      <h2>Archivo digital<br />de Gerencia</h2>
+      <p>Encuentra y organiza la documentación de tu área en un solo lugar.</p>
+      <div className="acceso-ilustracion" aria-hidden="true"><Icono nombre="folder_open" /><span>Archivo de Gerencia<small>Documentos · Carpetas · Consultas</small></span><Icono nombre="check_circle" /></div>
+    </aside>
+    <form ref={formulario} className="login" onSubmit={ingresar} aria-busy={busy}>
+      <h1>{recuperar ? 'Recuperar contraseña' : 'Iniciar sesión'}</h1>
+      <p className="suave">{recuperar ? 'El administrador puede restablecer la contraseña de tu cuenta.' : 'Ingresa tu correo y contraseña para continuar.'}</p>
+      {error && <p role="alert" className="error">{error}</p>}
+      {aviso && <p role="status" className="destino">{aviso}</p>}
+      {!recuperar && <label>Correo electrónico<input type="email" name="email" placeholder="nombre@ejemplo.gob.pe" autoComplete="username" maxLength={254} disabled={busy} required /></label>}
+      {!recuperar && <>
+        <label htmlFor="clave-acceso">Contraseña</label>
+        <div className="clave-acceso"><input id="clave-acceso" type={visible ? 'text' : 'password'} name="password" placeholder="Ingresa tu contraseña" autoComplete="current-password" disabled={busy} required />
+          <button type="button" disabled={busy} aria-label={visible ? 'Ocultar contraseña' : 'Mostrar contraseña'} aria-pressed={visible} onClick={() => setVisible(!visible)}><Icono nombre={visible ? 'visibility_off' : 'visibility'} /></button>
+        </div>
+        <label className="recordar-acceso"><input name="recordar" type="checkbox" disabled={busy} />Mantener mi sesión en este equipo</label>
+      </>}
+      {!recuperar && <button className="primario" disabled={busy}>{busy ? 'Procesando…' : 'Ingresar al archivo'}<Icono nombre="arrow_forward" /></button>}
+      <button className="enlace-acceso" type="button" disabled={busy} onClick={() => cambiarModo(!recuperar)}>
+        {recuperar ? 'Volver a iniciar sesión' : '¿Olvidaste tu contraseña?'}
+      </button>
+      <small className="acceso-ayuda">Acceso del personal autorizado de la Gerencia Municipal.</small>
+    </form>
+  </section>;
+}
+
+function Visor({ doc, pagina }) {
+  const [url, setUrl] = useState('');
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let activa = true;
+    let objeto;
+    api('/documentos/' + doc.id + '/pdf').then(blob => {
+      if (activa) {
+        objeto = URL.createObjectURL(blob);
+        setUrl(objeto);
+      }
+    }).catch(err => { if (activa) setError(err.message); });
+    return () => {
+      activa = false;
+      if (objeto) URL.revokeObjectURL(objeto);
+    };
+  }, [doc.id]);
+  if (error) return <p className="error" role="alert">{error}</p>;
+  if (!url) return <p role="status">Abriendo PDF…</p>;
+  return <div className="visor"><a href={url} download={nombre(doc)}>Descargar {nombre(doc)}</a>
+    <iframe src={pagina ? url + '#page=' + pagina : url} title={nombre(doc)} /></div>;
+}
+
+function DocumentosVinculados({ doc, abrir }) {
+  const [adjuntos, setAdjuntos] = useState([]);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    if (doc.estado === 'vinculado') return;
+    const controlador = new AbortController();
+    api('/documentos/' + doc.id + '/vinculados', { signal: controlador.signal })
+      .then(setAdjuntos)
+      .catch(err => { if (!controlador.signal.aborted) setError(err.message); });
+    return () => controlador.abort();
+  }, [doc.id, doc.estado]);
+  if (error) return <p className="aviso" role="status">No se pudieron consultar los documentos vinculados.</p>;
+  if (!adjuntos.length) return null;
+  return <section className="adjuntos-documento">
+    <h3>Documentos vinculados</h3>
+    <ul>{adjuntos.map(adjunto => <li key={adjunto.id} className="fila">
+      <div><strong>{adjunto.relacion}</strong><p className="suave">{adjunto.original}</p></div>
+      <button type="button" onClick={() => abrir(adjunto)}>Ver PDF</button>
+    </li>)}</ul>
+  </section>;
+}
+
+function DocumentoModal({ doc, cerrar, abrir, editar, renombrar, alRenombrar }) {
+  const [paginaIA,setPaginaIA]=useState(doc._paginaInicial || null);
+  useEffect(()=>{setPaginaIA(doc._paginaInicial || null);},[doc._paginaInicial]);
+  useEffect(() => {
+    const dialogo = document.getElementById('visor-documento');
+    dialogo.showModal();
+    return () => dialogo.close();
+  }, []);
+  return <dialog id="visor-documento" aria-labelledby="titulo-pdf" onCancel={cerrar}>
+    <div className="fila"><h2 id="titulo-pdf">{nombre(doc)}</h2><button onClick={cerrar}>Cerrar</button></div>
+    {(doc.avisos || []).map(aviso => <p className="aviso" key={aviso}>{aviso}</p>)}
+    <NombreDocumento api={api} documento={doc} permitido={renombrar} alGuardar={alRenombrar} />
+    <PanelIA api={api} documento={doc} puedeAplicar={Boolean(editar)} alAplicar={(ficha,nombre)=>editar?.({...doc,_ia_aplicar:ficha,_ia_nombre:nombre})} alFuente={pagina=>setPaginaIA(pagina)}/>
+    {editar && doc.estado === 'aprobado' && <button onClick={() => editar(doc)}>Corregir ficha</button>}
+    <Historial api={api} id={doc.id} />
+    <DocumentosVinculados doc={doc} abrir={abrir} />
+    <Visor doc={doc} pagina={paginaIA} />
+  </dialog>;
+}
+
+function Registros({ docs, abrir, carpeta, destacado, vacio = 'No hay documentos para mostrar.' }) {
+  const [vista, setVista] = useState('lista');
+  if (!docs.length) return <p className="vacio">{vacio}</p>;
+  return <div className={'coleccion-documentos vista-' + vista}>
+    {docs.length > 1 && <div className="herramientas-documentos">
+      <small>Documentos PDF</small>
+      <div className="selector-vista" role="group" aria-label="Vista de documentos">
+        {[['lista', 'view_list', 'Lista'], ['tarjetas', 'grid_view', 'Tarjetas']].map(([valor, icono, etiqueta]) =>
+          <button key={valor} type="button" aria-pressed={vista === valor} onClick={() => setVista(valor)}>
+            <Icono nombre={icono} />{etiqueta}
+          </button>)}
+      </div>
+    </div>}
+    <div className="registros">{docs.map(doc => <article className={'panel fila registro-documento' + (doc.id === destacado ? ' registro-destacado' : '')} key={doc.id}
+    aria-label={doc.id === destacado ? 'Documento seleccionado: ' + nombre(doc) : undefined}
+    ref={doc.id === destacado ? elemento => elemento?.scrollIntoView({ block: 'nearest' }) : undefined}>
+    <div className="documento-contenido">
+      <div className="documento-cabecera"><span className="documento-icono"><Icono nombre="picture_as_pdf" /></span>
+        <div><span className="estado">{doc.ficha.movimiento || 'Pendiente'}</span>
+          <h3><button className="documento-titulo" type="button" onClick={() => abrir(doc)}>{nombre(doc)}</button></h3>
+        </div>
+      </div>
+      <p className="documento-asunto">{doc.ficha.asunto}</p>
+      <small>{[doc.ficha.fecha, doc.ficha.presentado_por && 'Presentado por ' + doc.ficha.presentado_por,
+        doc.ficha.remitente && 'De ' + doc.ficha.remitente, doc.ficha.destinatario && 'Para ' + doc.ficha.destinatario].filter(Boolean).join(' · ')}</small>
+      {carpeta && doc.carpeta && <p className="ruta-registro"><Icono nombre="folder_open" />{ruta(doc.carpeta)}</p>}
+      {doc.ficha.ubicacion_fisica && <p className="ruta-registro"><Icono nombre="inventory_2" />Ubicación física · {doc.ficha.ubicacion_fisica}</p>}
+    </div>
+    <div className="acciones"><button onClick={() => abrir(doc)}>Ver PDF</button>
+      {carpeta && doc.carpeta && <button onClick={() => carpeta(doc.carpeta, doc.id)}>Ver carpeta</button>}
+    </div>
+  </article>)}</div></div>;
+}
+
+function ResultadosBusqueda({ docs, abrir, carpeta, servidor, alPagina, ocupado }) {
+  const [pagina, setPagina] = useState(0);
+  const resumen = useRef(null);
+  const total = servidor?.total ?? docs.length;
+  const ultima = Math.max(0, Math.ceil(total / FILAS_POR_PAGINA) - 1);
+  const actual = servidor ? servidor.pagina - 1 : Math.min(pagina, ultima);
+  const inicio = actual * FILAS_POR_PAGINA;
+  const fin = Math.min(inicio + FILAS_POR_PAGINA, total);
+
+  function cambiarPagina(nueva) {
+    if (servidor) alPagina(nueva + 1); else setPagina(nueva);
+    resumen.current.focus();
+  }
+
+  return <section className="resultados-busqueda" aria-label="Resultados de búsqueda">
+    <p ref={resumen} tabIndex={-1} role="status">
+      {total > 1 ? `Mostrando ${inicio + 1}–${fin} de ${total} documentos` :
+        total === 1 ? '1 documento' : '0 documentos'}
+    </p>
+    <Registros docs={servidor ? docs : docs.slice(inicio, fin)} abrir={abrir} carpeta={carpeta}
+      vacio="No se encontraron documentos. Cambia la consulta o limpia los filtros." />
+    {ultima > 0 && <nav className="archivos-paginacion fila" aria-label="Páginas de resultados">
+      <small>Página {actual + 1} de {ultima + 1}</small>
+      <div className="acciones">
+        <button type="button" disabled={ocupado || actual === 0} onClick={() => cambiarPagina(actual - 1)}>Anterior</button>
+        <button type="button" disabled={ocupado || actual === ultima} onClick={() => cambiarPagina(actual + 1)}>Siguiente</button>
+      </div>
+    </nav>}
+  </section>;
+}
+
+function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar }) {
+  const [ficha, setFicha] = useState({ siglas: '', fecha: '', remitente: '', destinatario: '', presentado_por: '', ubicacion_fisica: '', ...doc.ficha, ...doc._ia_aplicar });
+  const [campo, setCampo] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [observacion, setObservacion] = useState('');
+  const [confirmar, setConfirmar] = useState(false);
+  const [nombreManual, setNombreManual] = useState(doc._ia_nombre || doc.nombre_personalizado || '');
+  const [paginaIA,setPaginaIA]=useState(null);
+  const formularioFicha=useRef(null);
+  const [catalogos, setCatalogos] = useState({ ubicaciones_fisicas: [] });
+  const correccion = doc.estado === 'aprobado';
+  const codigo = [ficha.numero, ficha.anio, ficha.siglas].filter(Boolean).join('-');
+  const [lectura, setLectura] = useState({ documento: doc, estado: 'leyendo' });
+  const [intento, setIntento] = useState(0);
+  const editados = useRef(new Set(Object.keys(doc._ia_aplicar || {})));
+  const guardada = useRef(false);
+  const baseFicha = useRef(null);
+  const [modificada, setModificada] = useState(Boolean(doc._ia_aplicar || doc._ia_nombre));
+  const hayCambios = modificada || Boolean(baseFicha.current && (JSON.stringify(ficha) !== baseFicha.current || observacion || confirmar || nombreManual !== (doc.nombre_personalizado || '')));
+  useEffect(() => {
+    const salir = event => {
+      if (!hayCambios || guardada.current) return;
+      if (event.type === 'beforeunload') { event.preventDefault(); event.returnValue = ''; }
+      else if (!window.confirm('Tienes cambios sin guardar en la ficha. ¿Salir y descartarlos?')) event.preventDefault();
+    };
+    window.addEventListener('beforeunload', salir);
+    window.addEventListener('archivo-salir', salir);
+    return () => { window.removeEventListener('beforeunload', salir); window.removeEventListener('archivo-salir', salir); };
+  }, [hayCambios]);
+  useEffect(() => { api('/gestion/catalogos').then(setCatalogos).catch(() => {}); }, []);
+  useEffect(() => {
+    if (correccion) { baseFicha.current = JSON.stringify(ficha); setLectura({ documento: doc, estado: 'lista' }); return; }
+    const controlador = new AbortController();
+    setLectura(prev => ({ ...prev, estado: 'leyendo' }));
+    api('/documentos/' + doc.id + '/sugerir' + (intento ? '?releer=true' : ''), {
+      method: 'POST', signal: controlador.signal,
+    }).then(documento => {
+      if (controlador.signal.aborted) return;
+      setFicha(actual => {
+        const completada = { ...actual };
+        for (const [clave, valor] of Object.entries(documento.ficha)) {
+          if (!editados.current.has(clave)) completada[clave] = valor;
+        }
+        baseFicha.current = JSON.stringify(completada);
+        return completada;
+      });
+      setLectura({ documento, estado: 'lista' });
+    }).catch(err => {
+      if (!controlador.signal.aborted) {
+        setLectura(prev => ({ ...prev, estado: 'error', error: err.message }));
+      }
+    });
+    return () => controlador.abort();
+  }, [doc, intento]);
+  const propuesta = ficha.tipo && ficha.numero && ficha.anio ? (ficha.tipo.toUpperCase() + ' N° ' + codigo + '.pdf').replace(/[<>:"/\\|?*]/g, '-') : '';
+  const evidencia = lectura.documento.evidencia[campo];
+  const [coincidencias,setCoincidencias]=useState([]);
+  useEffect(()=>{
+    if(!ficha.tipo || !ficha.numero || !ficha.anio){setCoincidencias([]);return;}
+    const c=new AbortController();
+    const timer=setTimeout(()=>{const q=new URLSearchParams({numero:ficha.numero,anio:String(ficha.anio),tipo:ficha.tipo,pagina:'1',limite:'100'});api('/documentos?'+q,{signal:c.signal}).then(r=>setCoincidencias(r.items.filter(d=>d.id!==doc.id && (d.ficha.siglas||'').toLowerCase()===(ficha.siglas||'').trim().toLowerCase()))).catch(()=>{if(!c.signal.aborted)setCoincidencias([]);});},250);
+    return ()=>{clearTimeout(timer);c.abort();};
+  },[ficha.tipo,ficha.numero,ficha.anio,ficha.siglas,doc.id]);
+  async function aprobar(event) {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    guardada.current = true;
+    try { await guardar(doc, { ...ficha, anio: Number(ficha.anio), fecha: ficha.fecha || null,
+      version: lectura.documento.version ?? 0, observacion, confirmar_discrepancia: confirmar, nombre_documento: nombreManual }); }
+    catch (err) { guardada.current = false; setError(err.message); }
+    finally { setBusy(false); }
+  }
+  return <><details className="ayuda-ia"><summary><Icono nombre="auto_awesome" /><span>Ayuda con IA<small>Consultar sugerencias, resumir o preguntar sobre este documento</small></span></summary><PanelIA api={api} documento={lectura.documento} puedeAplicar={puedeEditarNombre} alFuente={pagina=>setPaginaIA(pagina)} alAplicar={(valores,nombre)=>{Object.keys(valores).forEach(k=>editados.current.add(k));setFicha(actual=>({...actual,...valores}));if(nombre)setNombreManual(nombre);formularioFicha.current?.scrollIntoView({behavior:'smooth',block:'start'});}}/></details><section className="revision">
+    <article className="panel">
+      <h3>PDF original</h3><p className="ruta">{doc.origen}</p>
+      <DocumentosVinculados doc={doc} abrir={abrir} />
+      <Visor doc={doc} pagina={paginaIA || evidencia?.pagina} />
+      <div className="evidencia" aria-live="polite">{evidencia ? <>
+        <strong>{evidencia.pagina ? 'Página ' + evidencia.pagina + ' · ' + (evidencia.origen || 'Texto detectado') : evidencia.origen}</strong><p><mark>{evidencia.linea}</mark></p>
+      </> : <p>Selecciona un campo para consultar el texto de origen, cuando esté disponible.</p>}</div>
+    </article>
+    <form ref={formularioFicha} className="panel" onSubmit={aprobar}>
+      <p className="guia-ficha">Compara los datos con el PDF. Los campos con * son obligatorios.</p>
+      {hayCambios && <p className="cambios-ficha" role="status">Hay cambios sin guardar</p>}
+      <div className="fila"><h3>{correccion ? 'Corregir ficha aprobada' : 'Ficha sugerida'}</h3>
+        {!correccion && <button type="button" disabled={busy || lectura.estado === 'leyendo'} onClick={() => setIntento(n => n + 1)}>Volver a leer PDF</button>}
+      </div>
+      {lectura.estado === 'leyendo' && <p className="suave" role="status">Leyendo el PDF para completar la ficha…</p>}
+      {lectura.estado === 'error' && <p className="aviso" role="alert">{lectura.error}</p>}
+      {lectura.documento.avisos.map(aviso => <p className="aviso" key={aviso}>{aviso}</p>)}
+      {lectura.documento.sugerencia_nombre?.titulo && !ficha.tipo ? <p className="destino">Se identificó el título del documento. Puedes guardarlo con «Editar nombre» sin inventar un código municipal.</p> : lectura.documento.campos_por_verificar?.length > 0 && <p className="aviso">Verifica estos campos: {lectura.documento.campos_por_verificar.join(', ')}. Completa únicamente información verificable.</p>}
+      <div className="destino">
+        <NombreDocumento api={api} documento={lectura.documento} sugerido={propuesta} borrador={nombreManual || undefined} permitido={puedeEditarNombre} deshabilitado={busy || lectura.estado === 'leyendo'} alEditar={setNombreManual} alProcesar={setBusy} alGuardar={guardado => setLectura({documento:guardado,estado:'lista'})} />
+        <p>{ficha.anio && ficha.tipo && ficha.movimiento ? ruta([ficha.anio, ficha.tipo, ficha.movimiento === 'Emitido' ? 'Emitidos' : 'Recibidos']) : 'Completa año, tipo y movimiento para ver el destino.'}</p>
+      </div>
+      <div className="campos">{campos.map(([key, label, choices]) => {
+        const props = {
+          'aria-label': label,
+          value: ficha[key] ?? '', required: requeridos.includes(key),
+          list: key === 'ubicacion_fisica' ? 'ubicaciones-disponibles' : undefined,
+          onFocus: () => {setCampo(key);setPaginaIA(null);}, onChange: e => {
+            setModificada(true);
+            editados.current.add(key);
+            setFicha({ ...ficha, [key]: e.target.value });
+          },
+        };
+        return <React.Fragment key={key}>{({tipo:'Identificación del documento',remitente:'Personas y ubicación',asunto:'Contenido'})[key] && <h4 className="grupo-campos">{({tipo:'Identificación del documento',remitente:'Personas y ubicación',asunto:'Contenido'})[key]}</h4>}<label className={key === 'asunto' ? 'ancho' : ''}>{label}{requeridos.includes(key) && <span aria-hidden="true"> *</span>}
+          {key === 'asunto' ? <><textarea {...props} rows={3} maxLength={500} placeholder="Se completa desde el PDF cuando se identifica el asunto." /><small className="suave">Asunto extraído del documento; comprueba el texto antes de guardar.</small>
+            <div className="verificacion-asunto">
+              {ficha.asunto && lectura.documento.evidencia.asunto?.contextual && <p className="aviso">Se completó automáticamente con un extracto de VISTO. Es una sugerencia de contexto: comprueba si corresponde al asunto; la decisión no aparece en las páginas disponibles.</p>}
+              {!ficha.asunto && <p className="aviso">No se identificó el asunto en las páginas disponibles. En acuerdos y resoluciones debe comprobarse la parte resolutiva; no se usarán los considerandos como asunto.</p>}
+              {ficha.asunto && lectura.documento.evidencia.asunto && <small>Fuente: {lectura.documento.evidencia.asunto.origen || 'Etiqueta ASUNTO'} · Página {lectura.documento.evidencia.asunto.pagina || 1}</small>}
+              <button type="button" onClick={()=>{setCampo('asunto');setPaginaIA(lectura.documento.evidencia.asunto?.pagina || 1);}}>Verificar asunto en el PDF</button>
+              {!ficha.asunto && <button type="button" disabled={busy || lectura.estado==='leyendo'} onClick={()=>{editados.current.delete('asunto');setIntento(n=>n+1);}}>Volver a reconocer el asunto</button>}
+            </div></> : choices ? <select {...props}><option value="">Seleccionar</option>{choices.map(value => <option key={value}>{value}</option>)}</select>
+            : <input {...props} type={key === 'fecha' ? 'date' : key === 'anio' ? 'number' : 'text'} min={key === 'anio' ? 1900 : undefined} max={key === 'anio' ? 9999 : undefined} step={key === 'anio' ? 1 : undefined} placeholder={key === 'anio' ? String(new Date().getFullYear()) : key === 'ubicacion_fisica' ? 'Indica estante, caja o archivador' : key === 'presentado_por' ? 'Solo si consta en el documento o cargo' : 'Sin dato legible en el documento'} pattern={key === 'numero' ? '[0-9]{1,8}(-[A-Za-z]{1,4})?' : undefined} />}
+          {['remitente','destinatario','presentado_por','ubicacion_fisica'].includes(key) && <small className="suave">{lectura.documento.evidencia[key] ? `Fuente: ${lectura.documento.evidencia[key].origen || 'Texto del PDF'} · Página ${lectura.documento.evidencia[key].pagina || 1}` : key === 'ubicacion_fisica' ? 'No consta en el PDF. Selecciona una ubicación del archivo físico.' : key === 'presentado_por' ? 'Solo se completa si el documento identifica expresamente al presentante.' : 'No se encontró una persona o dependencia identificable en el documento.'}</small>}
+          {key === 'numero' && lectura.documento.evidencia.numero?.validacion === 'consenso_ocr' && <small className="suave">Encabezado comprobado con {lectura.documento.evidencia.numero.lecturas} lecturas OCR. Puedes contrastarlo seleccionando este campo.</small>}
+          {key === 'movimiento' && <small className="suave">Respecto a Gerencia Municipal. {lectura.documento.evidencia.movimiento?.origen || 'Confirma quién emite y quién recibe.'}</small>}
+        </label></React.Fragment>;
+      })}</div>
+      <datalist id="ubicaciones-disponibles">{catalogos.ubicaciones_fisicas.map(u => <option key={u.id} value={u.observaciones || u.codigo}>{u.codigo}</option>)}</datalist>
+      {(correccion || (ficha.fecha && String(ficha.fecha).slice(0,4) !== String(ficha.anio))) && <div className="aviso">
+        <label>Motivo de la revisión<textarea value={observacion} onChange={e => setObservacion(e.target.value)} minLength={15} maxLength={2000} required placeholder="Explica la corrección o la discrepancia que verificaste en el PDF." /></label>
+        {ficha.fecha && String(ficha.fecha).slice(0,4) !== String(ficha.anio) && <label className="check-linea"><input type="checkbox" checked={confirmar} onChange={e => setConfirmar(e.target.checked)} required />Verifiqué que el PDF contiene esta diferencia entre fecha y año. Conservar los valores con mi justificación.</label>}
+      </div>}
+      <Historial api={api} id={doc.id} />
+      {coincidencias.length > 0 && <div className="aviso">
+        <strong>Ya existe un documento con este código.</strong>
+        {coincidencias.map(item => <p key={item.id}>{item.ficha.asunto} <button type="button" onClick={() => abrir(item)}>Ver registro</button></p>)}
+      </div>}
+      {puedeAprobar ? <button className="primario aprobar-ficha" disabled={busy || lectura.estado === 'leyendo'}>{busy ? 'Guardando…' : correccion ? 'Guardar corrección' : 'Aprobar ficha'}</button>
+        : <p>La ficha está pendiente de aprobación por un revisor.</p>}
+      {error && <p className="error" role="alert">{error}</p>}
+    </form>
+  </section></>;
+}
+
+const FILAS_POR_PAGINA = 8;
+const estadosLote = [
+  ['todos', 'Procesados'],
+  ['nuevo', 'Registrados'],
+  ['duplicado', 'Duplicados'],
+  ['error', 'Con errores'],
+];
+const estadoLote = item => item.error ? 'error' : item.duplicado ? 'duplicado' : 'nuevo';
+
+function ListaArchivos({ filas, vacio, compacta = false, ocupado = false }) {
+  const [pagina, setPagina] = useState(0);
+  const totalPaginas = Math.max(1, Math.ceil(filas.length / FILAS_POR_PAGINA));
+  const actual = Math.min(pagina, totalPaginas - 1);
+  const inicio = actual * FILAS_POR_PAGINA;
+  if (!filas.length) return <p className="vacio">{vacio}</p>;
+  return <>
+    <ul className={'archivos-lista' + (compacta ? ' lista-compacta' : '')}>{filas.slice(inicio, inicio + FILAS_POR_PAGINA).map(fila => {
+      const partes = fila.origen.split(/[\\/]/);
+      const archivo = partes.pop();
+      return <li key={fila.id}>
+        <div className="archivo-identidad"><strong>{compacta && fila.ver ? <button type="button" className="nombre-pdf" onClick={fila.ver}><Icono nombre="description" /><span>{archivo}</span></button> : archivo}</strong>
+          {!compacta && partes.length > 0 && <small>{partes.join(' / ')}</small>}
+          {fila.sugerencia && <small>Nombre sugerido: {fila.sugerencia}</small>}
+          {fila.detalle && (compacta ? <details className="detalle-pendiente"><summary>Motivo de revisión</summary><p>{fila.detalle}</p></details> : <small>{fila.detalle}</small>)}
+          {fila.error && <small className="archivo-error">{fila.error}</small>}
+        </div>
+        {!compacta && <span className={'archivo-estado ' + fila.estado}>{fila.etiqueta}</span>}
+        {(fila.ver || fila.abrir || fila.eliminar) && <div className="acciones archivo-acciones">
+          {fila.ver && !compacta && <button type="button" onClick={fila.ver}>Ver PDF</button>}
+          {fila.abrir && <button type="button" onClick={fila.abrir}>{fila.accion}</button>}{fila.eliminar && <button type="button" className="boton-eliminar" onClick={fila.eliminar}>Eliminar</button>}
+        </div>}
+      </li>;
+    })}</ul>
+    {totalPaginas > 1 && <div className="archivos-paginacion fila" role="group" aria-label="Páginas de archivos">
+      <small aria-live="polite">{inicio + 1}–{Math.min(inicio + FILAS_POR_PAGINA, filas.length)} de {filas.length} archivos</small>
+      <div className="acciones">
+        <button type="button" disabled={ocupado || actual === 0} onClick={() => setPagina(actual - 1)}>Página anterior</button>
+        <button type="button" disabled={actual >= totalPaginas - 1} onClick={() => setPagina(actual + 1)}>Página siguiente</button>
+      </div>
+    </div>}
+  </>;
+}
+
+function ResultadoLote({ lote, total, procesando, abrir }) {
+  const [filtro, setFiltro] = useState('todos');
+  const cantidades = { todos: lote.length, nuevo: 0, duplicado: 0, error: 0 };
+  lote.forEach(item => { cantidades[estadoLote(item)] += 1; });
+  const filas = lote.map((item, index) => {
+    const estado = estadoLote(item);
+    const aprobado = item.documento?.estado === 'aprobado';
+    const vinculado = item.documento?.estado === 'vinculado';
+    return {
+      id: index, origen: item.origen, estado, error: item.error,
+      detalle: aprobado ? ruta(item.documento.carpeta) : item.documento?.motivo_revision,
+      etiqueta: estado === 'error' ? 'Error de carga' : aprobado ? 'Archivado' : vinculado ? 'Vinculado' : estado === 'duplicado' ? 'PDF idéntico' : 'Por revisar',
+      accion: aprobado || vinculado ? 'Ver PDF' : 'Revisar ficha',
+      abrir: item.documento && (() => abrir(item.documento)),
+    };
+  }).filter(fila => filtro === 'todos' || fila.estado === filtro);
+  return <section className="panel panel-carga">
+    <div className="fila"><h2>Resultado del lote</h2>
+      <p className="suave" role="status">{procesando ? 'Procesando' : 'Lote completado'} · {lote.length} de {total} PDF · {lote.filter(item => item.documento?.estado === 'aprobado').length} en el archivo</p>
+    </div>
+    {procesando && <progress aria-label="Progreso de la carga" max={total} value={lote.length} />}
+    <div className="filtros-lote" role="group" aria-label="Filtrar resultados del lote">
+      {estadosLote.map(([id, label]) => <button key={id} type="button" aria-pressed={filtro === id} onClick={() => setFiltro(id)}>
+        {label} <strong>{cantidades[id]}</strong>
+      </button>)}
+    </div>
+    <ListaArchivos key={filtro} filas={filas} vacio={procesando && !lote.length ? 'Esperando el primer resultado…' : 'No hay archivos en esta categoría.'} />
+  </section>;
+}
+
+function Pendientes({ documentos, ver, revisar, eliminar, clasificar, procesando, vacio = 'No hay PDF pendientes en esta carpeta.' }) {
+  const [consulta, setConsulta] = useState('');
+  const normalizarTexto = valor => String(valor || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  const filtrados = documentos.filter(doc => normalizarTexto(doc.origen + ' ' + doc.original).includes(normalizarTexto(consulta.trim())));
+  return <section className="panel panel-carga panel-pendientes" tabIndex={-1} aria-label="Documentos pendientes de revisión">
+    <div className="fila"><h2>Pendientes de revisión</h2><div className="acciones"><small>{documentos.length} PDF</small>
+      {clasificar && documentos.length > 0 && <button type="button" disabled={procesando} onClick={clasificar}>Clasificar pendientes</button>}
+    </div></div>
+    {documentos.length > 0 && <div className="buscar-pendientes"><Icono nombre="search" /><input type="search" aria-label="Buscar PDF pendiente" placeholder="Buscar un PDF pendiente…" value={consulta} onChange={e => setConsulta(e.target.value)} /><small role="status">{filtrados.length} de {documentos.length}</small></div>}
+    <ListaArchivos key={consulta} compacta vacio={consulta ? 'No hay documentos que coincidan con la búsqueda.' : vacio} filas={filtrados.map(doc => ({
+      id: doc.id, origen: doc.origen, estado: 'nuevo', etiqueta: 'Pendiente', detalle: doc.motivo_revision, sugerencia: doc.sugerencia_nombre?.nombre,
+      ver: () => ver(doc), accion: 'Revisar', abrir: () => revisar(doc), eliminar: eliminar ? () => eliminar(doc) : null,
+    }))} />
+  </section>;
+}
+
+function Icono({ nombre }) {
+  return <span className="material-symbols-outlined" aria-hidden="true">{nombre}</span>;
+}
+
+function App() {
+  const [user, setUser] = useState(undefined);
+  const [sesion, setSesion] = useState(null);
+  const [pantalla, setPantalla] = useState('inicio');
+  const [alertasTramites, setAlertasTramites] = useState(0);
+  const [vistaInicio, setVistaInicio] = useState('resumen');
+  const [docs, setDocs] = useState([]);
+  const [resumenArchivo,setResumenArchivo]=useState({aprobados:0,grupos:[]});
+  const [paginaCarpeta,setPaginaCarpeta]=useState(1);
+  const [documentosCarpeta,setDocumentosCarpeta]=useState({items:[],total:0});
+  const [cargandoCarpeta,setCargandoCarpeta]=useState(false);
+  const [pendientes, setPendientes] = useState([]);
+  const [aniosGuardados, setAniosGuardados] = useState([]);
+  const [creandoAnio, setCreandoAnio] = useState(false);
+  const [nuevoAnio, setNuevoAnio] = useState('');
+  const [guardandoAnio, setGuardandoAnio] = useState(false);
+  const anioActual = new Date().getFullYear();
+  const anios = [...new Set([
+    ...aniosGuardados,
+    ...resumenArchivo.grupos.map(g=>g.anio).filter(Boolean),
+    ...Array.from({ length: Math.max(1, anioActual - 2023 + 1) }, (_, i) => 2023 + i),
+    ...[...docs, ...pendientes].map(doc => Number(doc.ficha?.anio)).filter(anio => Number.isInteger(anio) && anio >= 1900 && anio <= 9999),
+  ])].sort((a, b) => b - a);
+  const [resultados, setResultados] = useState(null);
+  const [versionBusqueda, setVersionBusqueda] = useState(0);
+  const [buscando, setBuscando] = useState(false);
+  const consultaActual = useRef(null);
+  const [filtros, setFiltros] = useState(filtrosIniciales);
+  const [niveles, setNiveles] = useState([]);
+  const [destacado, setDestacado] = useState(null);
+  const [revision, setRevision] = useState(null);
+  const [visor, setVisor] = useState(null);
+  const [lote, setLote] = useState([]);
+  const [carga, setCarga] = useState({ id: 0, total: 0 });
+  const [procesando, setProcesando] = useState(false);
+  const [archivosPorEnviar, setArchivosPorEnviar] = useState([]);
+  const [progresoEnvio, setProgresoEnvio] = useState({enviados:0,total:0});
+  const [seleccionCarga, setSeleccionCarga] = useState(null);
+  const [leyendoCarpeta, setLeyendoCarpeta] = useState(false);
+  const rutasCarga = useRef(new WeakMap());
+  const [movimientoLote, setMovimientoLote] = useState('');
+  const [arrastrando, setArrastrando] = useState(false);
+  const selectorPDF = useRef(null);
+  const selectorCarpeta = useRef(null);
+  const [error, setError] = useState('');
+  const [aviso, setAviso] = useState('');
+
+  useEffect(() => {
+    const controlador = new AbortController();
+    api('/auth/usuario', { signal: controlador.signal }).then(setUser).catch(err => {
+      if (!controlador.signal.aborted) { setUser(null); if (err.status !== 401) setError(err.message); }
+    });
+    const vencida = () => setUser(null);
+    window.addEventListener('sesion-vencida', vencida);
+    return () => { controlador.abort(); window.removeEventListener('sesion-vencida', vencida); };
+  }, []);
+  useEffect(() => {
+    if (!user) {setAlertasTramites(0);return;}
+    let activa=true;
+    const actualizar=()=>api('/operaciones/alertas').then(d=>{if(activa)setAlertasTramites(d.total);}).catch(()=>{});
+    actualizar();const timer=setInterval(actualizar,60000);
+    return ()=>{activa=false;clearInterval(timer);};
+  },[user,pantalla]);
+  async function cerrarSesion() {
+    if (!permitirSalida()) return;
+    try { await api('/auth/salir', { method: 'POST' }); setUser(null); }
+    catch (err) { setError(err.message); }
+  }
+  const [eliminando, setEliminando] = useState(false);
+  async function eliminarPendiente(doc) {
+    if (eliminando || !window.confirm(`¿Eliminar «${doc.nombre || doc.original}» de los documentos por revisar?
+El registro y el PDF se conservarán para trazabilidad, pero dejará de estar disponible en el archivo.`)) return;
+    setEliminando(true); setError('');
+    try {
+      const r = await api('/documentos/'+doc.id,{method:'DELETE'});
+      setPendientes(prev=>prev.filter(d=>d.id!==doc.id));
+      setRevision(prev=>prev?.id===doc.id ? null : prev);
+      setVisor(prev=>prev?.id===doc.id ? null : prev);
+      setAviso(r.mensaje); await recargar();
+    } catch(e) {setError(e.message);} finally {setEliminando(false);}
+  }
+  async function recargar() {
+    const [aprobados, porRevisar] = await Promise.all([
+      api('/resumen'), api('/documentos?estado=pendiente'),
+    ]);
+    setDocs(aprobados.recientes); setResumenArchivo(aprobados);
+    setPendientes(porRevisar);
+  }
+  useEffect(() => {
+    consultaActual.current?.abort();
+    setBuscando(false);
+    setSesion(null);
+    setDocs([]);
+    setPendientes([]);
+    setResultados(null);
+    setRevision(null);
+    setVisor(null);
+    setLote([]);
+    setError('');
+    setAviso('');
+    if (!user) return;
+    let activa = true;
+    setAniosGuardados([]);
+    Promise.all([api('/sesion'), api('/resumen'), api('/documentos?estado=pendiente'), api('/anios').catch(err => {
+      if (err.status === 404) return [];
+      throw err;
+    })])
+      .then(([s, aprobados, porRevisar, guardados]) => {
+        if (activa) { setSesion(s); setDocs(aprobados.recientes); setResumenArchivo(aprobados); setPendientes(porRevisar); setAniosGuardados(guardados); }
+      }).catch(err => { if (activa) setError(err.message); });
+    return () => { activa = false; };
+  }, [user]);
+
+  function navegar(vista) {
+    if (!permitirSalida()) return false;
+    if (['inicio', 'buscar', 'carpetas'].includes(vista)) {
+      setPantalla('inicio');
+      setVistaInicio(vista === 'inicio' ? 'resumen' : vista);
+    } else setPantalla(vista);
+    setError('');
+    setAviso('');
+    requestAnimationFrame(() => { document.getElementById('contenido-principal')?.focus({ preventScroll: true }); window.scrollTo({ top: 0, behavior: 'instant' }); });
+  }
+  function abrirCarpeta(path, documento = null) { setPaginaCarpeta(1); setDestacado(documento); setNiveles(path); navegar('carpetas'); }
+  async function buscar(event) {
+    event.preventDefault();
+    await consultar(filtros);
+  }
+  async function buscarDesdeInicio(event) {
+    event.preventDefault();
+    const datos = new FormData(event.currentTarget);
+    const criterios = { ...filtrosIniciales, q: String(datos.get('q') || '').trim(), anio: String(datos.get('anio') || ''), tipo: String(datos.get('tipo') || '') };
+    setFiltros(criterios);
+    setResultados(null);
+    navegar('buscar');
+    await consultar(criterios);
+  }
+  async function consultar(criterios, pagina = 1) {
+    consultaActual.current?.abort();
+    setVersionBusqueda(version => version + 1);
+    setError('');
+    const controlador = new AbortController();
+    consultaActual.current = controlador;
+    setBuscando(true);
+    setResultados([]);
+    const query = new URLSearchParams(Object.entries(criterios).filter(([, value]) => value));
+    query.set('pagina', String(pagina)); query.set('limite', String(FILAS_POR_PAGINA));
+    try {
+      const docs = await api('/documentos?' + query, { signal: controlador.signal });
+      if (!controlador.signal.aborted) setResultados(docs);
+    } catch (err) {
+      if (!controlador.signal.aborted) setError(err.message);
+    } finally {
+      if (!controlador.signal.aborted) setBuscando(false);
+    }
+  }
+  function limpiarBusqueda() {
+    consultaActual.current?.abort();
+    setVersionBusqueda(version => version + 1);
+    setFiltros(filtrosIniciales);
+    setResultados(null);
+    setBuscando(false);
+    setError('');
+    consultar(filtrosIniciales);
+  }
+  async function procesarLote(entradas, procesar) {
+    setError('');
+    setAviso('');
+    setProcesando(true);
+    setCarga(prev => ({ id: prev.id + 1, total: entradas.length }));
+    setLote([]);
+    const filasProcesadas = [];
+    try {
+      for (const entrada of entradas) {
+        const origen = entrada.origen;
+        let fila;
+        try {
+          fila = { origen, ...await procesar(entrada) };
+          const doc = fila.documento;
+          if (doc.estado === 'aprobado') {
+            setDocs(prev => prev.some(item => item.id === doc.id) ? prev : [doc, ...prev]);
+            setPendientes(prev => prev.filter(item => item.id !== doc.id));
+            setResultados(null);
+          } else if (doc.estado === 'vinculado') {
+            setPendientes(prev => prev.filter(item => item.id !== doc.id));
+          } else {
+            setPendientes(prev => [doc, ...prev.filter(item => item.id !== doc.id)]);
+          }
+        }
+        catch (err) { fila = { origen, error: err.message }; }
+        filasProcesadas.push(fila);
+        setLote(prev => [...prev, fila]);
+      }
+      await recargar();
+    } catch (err) { setError(err.message); }
+    finally { setProcesando(false); }
+    return filasProcesadas;
+  }
+  function prepararSeleccion(archivos) {
+    const pdf=archivos.filter(f=>/\.pdf$/i.test(f.name));
+    const validos=pdf.filter(f=>f.size<=20*1024*1024);
+    setError('');setAviso('');
+    if(!validos.length){setSeleccionCarga(null);setError('No hay PDF de hasta 20 MiB en esta selección.');return;}
+    if(validos.length>2000){setError('Selecciona hasta 2000 PDF por carga. Divide la carpeta en varios grupos.');return;}
+    const ruta=validos[0].webkitRelativePath||rutasCarga.current.get(validos[0])||'';
+    setSeleccionCarga({archivos:validos,nombre:ruta.includes('/')?ruta.split('/')[0]:'Documentos seleccionados',
+      bytes:validos.reduce((n,f)=>n+f.size,0),otros:archivos.length-pdf.length,grandes:pdf.length-validos.length});
+  }
+  function cargar(event) {
+    const archivos=[...event.currentTarget.files];
+    event.currentTarget.value='';
+    prepararSeleccion(archivos);
+  }
+  async function soltarArchivos(event) {
+    event.preventDefault();setArrastrando(false);
+    if(procesando||leyendoCarpeta)return;
+    const entradas=[...event.dataTransfer.items].map(item=>item.webkitGetAsEntry?.()).filter(Boolean);
+    const sueltos=[...event.dataTransfer.files];
+    if(!entradas.some(e=>e.isDirectory)){prepararSeleccion(sueltos);return;}
+    setLeyendoCarpeta(true);setError('');
+    const archivos=[];
+    async function recorrer(entrada,ruta='') {
+      if(entrada.isFile){
+        const file=await new Promise((resolve,reject)=>entrada.file(resolve,reject));
+        rutasCarga.current.set(file,ruta+file.name);archivos.push(file);return;
+      }
+      const lector=entrada.createReader();
+      while(true){
+        const hijos=await new Promise((resolve,reject)=>lector.readEntries(resolve,reject));
+        if(!hijos.length)break;
+        for(const hijo of hijos)await recorrer(hijo,ruta+entrada.name+'/');
+      }
+    }
+    try{for(const entrada of entradas)await recorrer(entrada);prepararSeleccion(archivos);}
+    catch{setError('No se pudo leer la carpeta. Intenta con Elegir carpeta.');}
+    finally{setLeyendoCarpeta(false);}
+  }
+  async function cargarArchivos(seleccion) {
+    if (procesando) return;
+    const archivos = seleccion.filter(file => /\.pdf$/i.test(file.name));
+    if (!archivos.length) { setError('La selección no contiene archivos PDF.'); return; }
+    setProcesando(true); setError(''); setAviso(''); setLote([]);
+    setProgresoEnvio({enviados:0,total:archivos.length});
+    let recibidos = 0;
+    let loteServidor;
+    setArchivosPorEnviar(archivos);
+    async function enviarConReintento(path, options) {
+      for (let intento = 0; ; intento++) {
+        try { return await api(path, options); }
+        catch (e) {
+          if (intento >= 2 || (e.status && ![502,503,504].includes(e.status))) throw e;
+          await new Promise(resolve => setTimeout(resolve, 1000 * (intento + 1)));
+        }
+      }
+    }
+    try {
+      loteServidor = await api('/lotes', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({nombre: `Carga de ${archivos.length} PDF`}) });
+      setCarga(prev => ({ id:prev.id+1,total:archivos.length }));
+      for (const file of archivos) {
+        const data = new FormData(); data.set('archivo',file);data.set('ruta',file.webkitRelativePath || rutasCarga.current.get(file) || file.name);data.set('movimiento',movimientoLote);
+        data.set('solicitud', crypto.randomUUID().replaceAll('-',''));
+        await enviarConReintento(`/lotes/${loteServidor.id}/archivos`,{method:'POST',body:data});
+        recibidos++; setProgresoEnvio({enviados:recibidos,total:archivos.length}); setArchivosPorEnviar(archivos.slice(recibidos)); setAviso(`Enviando PDF al servidor: ${recibidos} de ${archivos.length}.`);
+      }
+      await enviarConReintento(`/lotes/${loteServidor.id}/iniciar`,{method:'POST'});
+      setSeleccionCarga(null);
+      setAviso(`Lote #${loteServidor.id} recibido. El servidor continuará leyendo los PDF; consulta Historial de cargas.`);
+    } catch(e) {
+      setAviso('');
+      let iniciado = false;
+      if (loteServidor && recibidos) {
+        try { await api(`/lotes/${loteServidor.id}/iniciar`,{method:'POST'}); iniciado = true; } catch { /* Se conserva en Historial de cargas. */ }
+      }
+      const mensaje = e.status ? e.message : 'Se interrumpió la conexión con el servidor.';
+      setError(`${mensaje} Se confirmaron ${recibidos} de ${archivos.length} PDF. ${iniciado ? 'Los confirmados continúan procesándose.' : 'Consulta Historial de cargas para procesar los archivos recibidos.'} Puedes reintentar los restantes sin volver a elegirlos.`);
+    } finally { setProcesando(false); setCarga(prev => ({...prev,id:prev.id+1})); }
+  }
+
+  function clasificarPendientes() {
+    const query = new URLSearchParams({ movimiento_lote: movimientoLote });
+    return procesarLote(pendientes, doc => api('/documentos/' + doc.id + '/clasificar?' + query, { method: 'POST' }));
+  }
+  async function guardar(doc, ficha) {
+    const guardado = await api('/documentos/' + doc.id + (doc.estado === 'aprobado' ? '/ficha' : '/aprobar'), {
+      method: doc.estado === 'aprobado' ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ficha),
+    });
+    setRevision(null);
+    setResultados(null);
+    setPendientes(actuales => actuales.filter(item => item.id !== guardado.id));
+    if (doc.estado === 'aprobado') abrirCarpeta(guardado.carpeta);
+    else navegar('carga');
+    setAviso((doc.estado === 'aprobado' ? 'Ficha corregida: ' : 'Documento archivado como ') + guardado.nombre);
+    setLote(prev => prev.map(item => item.documento?.id === guardado.id ? { ...item, documento: guardado } : item));
+    try { await recargar(); }
+    catch (err) { setError('El documento se aprobó. No se pudo actualizar el listado: ' + err.message); }
+    if (doc.estado !== 'aprobado') requestAnimationFrame(() => {
+      const bandeja = document.querySelector('.espacio-carga .panel-pendientes');
+      bandeja?.scrollIntoView({block:'start',behavior:'instant'});
+      bandeja?.focus({preventScroll:true});
+    });
+  }
+  const puede = accion => sesion?.permisos.includes(accion);
+  function abrirDesdeCarga(doc) {
+    if (doc.estado !== 'pendiente') setVisor(doc);
+    else setRevision(doc);
+  }
+  useEffect(()=>{
+    if(!sesion || pantalla!=='inicio' || vistaInicio!=='carpetas' || niveles.length!==3)return;
+    const c=new AbortController();setCargandoCarpeta(true);
+    const q=new URLSearchParams({pagina:String(paginaCarpeta),limite:'12',anio:String(niveles[0]),tipo:niveles[1],movimiento:niveles[2]==='Emitidos'?'Emitido':'Recibido'});
+    api('/documentos?'+q,{signal:c.signal}).then(setDocumentosCarpeta).catch(e=>{if(!c.signal.aborted)setError(e.message);}).finally(()=>{if(!c.signal.aborted)setCargandoCarpeta(false);});
+    return ()=>c.abort();
+  },[sesion,pantalla,vistaInicio,JSON.stringify(niveles),paginaCarpeta,resumenArchivo]);
+  useEffect(()=>{if(sesion && pantalla==='inicio' && vistaInicio==='buscar' && resultados===null && !buscando)consultar(filtros);},[sesion,pantalla,vistaInicio]);
+  const dentro = documentosCarpeta.items;
+  const gruposCarpeta=resumenArchivo.grupos.map(g=>({...g,carpeta:[String(g.anio),g.tipo,g.movimiento==='Emitido'?'Emitidos':'Recibidos']})).filter(g=>niveles.every((v,i)=>g.carpeta[i]===String(v)));
+  function rutaPendiente(doc) {
+    // Las sugerencias contradictorias se resuelven en revision, no en carpetas.
+    if (doc.clasificacion_conflictiva || /datos distintos|año.*distint|confirma el tipo/i.test(doc.motivo_revision || '')) return [];
+    const { anio, tipo, movimiento } = doc.ficha;
+    const subcarpeta = movimiento && (movimiento === 'Emitido' ? 'Emitidos' : 'Recibidos');
+    if (!anio || !tipo) return [];
+    return [String(anio), tipo, subcarpeta];
+  }
+  const pendientesCarpeta = pendientes.filter(doc => niveles.every((nivel, index) => String(rutaPendiente(doc)[index]) === String(nivel)));
+  const subcarpetasDetectadas = [...new Set([
+    ...gruposCarpeta.map(g => g.carpeta[niveles.length]),
+    ...pendientesCarpeta.map(doc => rutaPendiente(doc)[niveles.length]),
+  ].filter(Boolean))].sort();
+  const seccionesCarpeta = [
+    [['Años del archivo', anios.map(String)]],
+    [
+      ...seccionesDocumentales.map(([titulo, carpetas]) => [titulo, carpetas.map(([clave]) => clave)]),
+      ['Otros tipos documentales', ['Otro', ...subcarpetasDetectadas.filter(tipo => !etiquetasCarpeta.has(tipo))]],
+    ],
+    [['Movimiento documental', ['Emitidos', 'Recibidos']]],
+  ][niveles.length] || [];
+
+  return <>
+    <a className="saltar-contenido" href="#contenido-principal">Ir al contenido</a>
+    <header className="cabecera"><div className="fila"><div className="identidad"><div className="logo-institucional"><img className="logo-municipal" src="/logo-tamburco.png?v=original" width="66" height="74" alt="Escudo de la Municipalidad Distrital de Tamburco" decoding="async" /></div><div className="identidad-texto"><strong>Gerencia Municipal</strong><p>Municipalidad Distrital de Tamburco</p></div></div>
+      <span className="cabecera-archivo"><Icono nombre="folder_copy" />Archivo digital</span>
+      {user && <button onClick={cerrarSesion}>Cerrar sesión</button>}</div></header>
+    <div className={sesion ? 'espacio-gerencia' : undefined}>
+    {sesion && <nav className="menu-gerencia" aria-label="Secciones del archivo">
+      <div className="menu-titulo">Mi archivo</div>
+      {pantallas.map(([key, label, icono]) =>
+      <button key={key} aria-current={pantalla === key ? 'page' : undefined} onClick={() => navegar(key)}>
+        <Icono nombre={icono} />{label}
+        {key === 'carga' && pendientes.length > 0 && <span className="menu-contador">{pendientes.length}</span>}
+        {key === 'expedientes' && alertasTramites > 0 && <span className="menu-contador" title="Trámites vencidos o próximos a vencer">{alertasTramites}</span>}
+      </button>)}
+      {user.rol === 'admin' && <button aria-current={pantalla === 'gestion' ? 'page' : undefined} onClick={() => navegar('gestion')}><Icono nombre="settings" />Administración</button>}
+      <div className="menu-pie"><Icono nombre="account_circle" /><span>{user.nombre || 'Mi cuenta'}<small>{user.rol === 'admin' ? 'Administrador' : 'Personal de Gerencia'}</small></span></div>
+    </nav>}
+    <main id="contenido-principal" tabIndex={-1} className={"marco" + (pantalla === "inicio" ? " inicio-compacto" : "")}>
+      {user === undefined && <p role="status">Verificando sesión…</p>}
+      {error && user !== null && !sesion && <button type="button" onClick={() => {setError('');api('/auth/usuario').then(setUser).catch(e=>{if(e.status===401)setUser(null);else setError(e.message);});}}>Reintentar conexión</button>}
+      {user === null && <Login alIngresar={setUser} />}
+      {user && error && !sesion && <button type="button" onClick={cerrarSesion}>Ingresar con otra cuenta</button>}
+      {error && <p className="error" role="alert">{error}</p>}
+      {aviso && <p className="aviso" role="status">{aviso}</p>}
+      {!sesion && user && !error && <p role="status">Conectando con el archivo…</p>}
+      {sesion && pantalla === 'inicio' && <section className="inicio-unificado">
+        <div className="inicio-titulo inicio-bienvenida"><div><h1>Archivo de Gerencia</h1><p className="suave">Busca, consulta y organiza tus documentos.</p></div></div>
+        <div className="inicio-vistas" role="group" aria-label="Organizar el inicio">
+          {[['resumen','Resumen','dashboard'],['buscar','Buscar','search'],['carpetas','Carpetas','folder_open']].map(([clave,texto,icono])=><button key={clave} type="button" aria-pressed={vistaInicio === clave} onClick={() => setVistaInicio(clave)}><Icono nombre={icono} />{texto}</button>)}
+        </div>
+      </section>}
+      {sesion && pantalla === 'inicio' && vistaInicio === 'resumen' && <>
+        <section className="portada">
+          <div className="fila"><div><h2>Buscar un documento</h2></div>
+            {puede('cargar') && <button type="button" onClick={() => { setRevision(null); navegar('carga'); }}><Icono nombre="upload_file" /> Cargar documentos</button>}
+          </div>
+          <form className="busqueda-portada busqueda-con-filtros" onSubmit={buscarDesdeInicio}>
+            <label className="busqueda-texto"><span>Qué documento buscas</span><input name="q" type="search" maxLength={200} placeholder="Persona, asunto o número de documento" /></label>
+            <label className="busqueda-selector"><span>Año</span><select name="anio" defaultValue=""><option value="">Todos los años</option>{anios.map(anio => <option key={anio} value={anio}>{anio}</option>)}</select></label>
+            <label className="busqueda-selector"><span>Tipo de documento</span><select name="tipo" defaultValue=""><option value="">Todos los tipos</option>{tipos.map(tipo => <option key={tipo} value={tipo}>{tipo}</option>)}</select></label>
+            <button className="primario"><Icono nombre="search" /> Buscar</button>
+          </form>
+        </section>
+        <section className="carpetas-inicio">
+          <div className="fila encabezado-seccion"><h2>Años con documentos</h2><button type="button" onClick={() => abrirCarpeta([])}>Ver todos los años <span aria-hidden="true">→</span></button></div>
+          <div className="carpetas-archivo">{!resumenArchivo.grupos.some(g => g.cantidad > 0) && <p className="vacio">Tus documentos aparecerán aquí después de aprobarlos.</p>}{anios.filter(anio => resumenArchivo.grupos.some(g => String(g.anio) === String(anio) && g.cantidad > 0)).map(anio => <button type="button" key={anio} onClick={() => abrirCarpeta([String(anio)])}>
+            <span className="carpeta-icono"><Icono nombre="folder" /></span>
+            <span className="carpeta-nombre"><strong>{anio}</strong><small>{resumenArchivo.grupos.filter(g => String(g.anio) === String(anio)).reduce((n,g)=>n+g.cantidad,0)} documentos</small></span>
+            <span className="carpeta-flecha" aria-hidden="true">↗</span>
+          </button>)}</div>
+        </section>
+        <div className="inicio-paneles">
+          <section aria-labelledby="ultimos-registros">
+            <div className="encabezado-seccion"><h2 id="ultimos-registros">Últimos registros</h2></div>
+            <Registros docs={[...docs].sort((a,b) => b.aprobado.localeCompare(a.aprobado)).slice(0, 4)} abrir={setVisor} carpeta={abrirCarpeta} />
+          </section>
+          <section aria-labelledby="revision-inicio">
+            <div className="encabezado-seccion"><h2 id="revision-inicio">Por revisar</h2></div>
+            {pendientes.length > 0 ? <ul className="cola-inicio">{pendientes.slice(0, 4).map(doc => <li key={doc.id}>
+              <button type="button" onClick={() => { navegar('carga'); abrirDesdeCarga(doc); }}>
+                <Icono nombre="description" /><span>{doc.original}</span><span className="accion-revisar">Revisar →</span>
+              </button>
+            </li>)}</ul> : <p className="vacio">No hay fichas pendientes.</p>}
+          </section>
+        </div>
+      </>}
+      {sesion && pantalla === 'inicio' && vistaInicio === 'buscar' && <>
+        <h2 className="inicio-subtitulo">Buscar documentos</h2>
+        <form className="panel panel-busqueda" onSubmit={buscar}>
+          <div className="buscador-directo">
+            <label>Número, persona, asunto o texto<input type="search" maxLength={200} placeholder="Ej. 001-2024 o Juan Pérez" value={filtros.q} onChange={e => setFiltros({ ...filtros, q: e.target.value })} /></label>
+            <button className="primario" disabled={buscando}><Icono nombre="search" /> Buscar</button>
+          </div>
+          <div className="filtros-rapidos">
+            {[['anio', 'Año', anios], ['tipo', 'Tipo documental', tipos], ['movimiento', 'Movimiento', movimientos]].map(([key, label, values]) =>
+              <label key={key}>{label}<select value={filtros[key]} onChange={e => setFiltros({ ...filtros, [key]: e.target.value })}>
+                <option value="">Todos</option>{values.map(value => <option key={value}>{value}</option>)}
+              </select></label>)}
+            <button type="button" onClick={limpiarBusqueda}>Limpiar búsqueda</button>
+          </div>
+          <details className="filtros-busqueda">
+          <summary>Más filtros</summary>
+          <div className="campos">
+            <label>Número exacto<input type="search" maxLength={100} placeholder="Ej. 054 o 054-2024" value={filtros.numero} onChange={e => setFiltros({ ...filtros, numero: e.target.value })} /></label>
+            <label>Relación con la persona<select value={filtros.rol} onChange={e => setFiltros({ ...filtros, rol: e.target.value })}>
+              <option value="">Todas</option><option value="presentado_por">Presentado por</option><option value="remitente">Remitente</option>
+              <option value="destinatario">Destinatario</option><option value="mencion">Aparece en el texto</option>
+            </select></label>
+          </div>
+          </details>
+        </form>
+        {buscando ? <p role="status">Buscando documentos…</p> :
+          <ResultadosBusqueda key={versionBusqueda} docs={resultados?.items ?? docs} servidor={resultados?.items ? resultados : null} alPagina={pagina=>consultar(filtros,pagina)} ocupado={buscando} abrir={setVisor} carpeta={abrirCarpeta} />}
+      </>}
+      {sesion && pantalla === 'inicio' && vistaInicio === 'carpetas' && <>
+      <div className="herramientas-anios">
+        <label className="selector-anio">Abrir año
+          <select aria-label="Seleccionar año del archivo" value={pantalla === 'inicio' && vistaInicio === 'carpetas' ? niveles[0] || '' : ''} onChange={e => { if (e.target.value) abrirCarpeta([e.target.value]); }}>
+            <option value="">Seleccionar año</option>{anios.map(anio => <option key={anio} value={anio}>{anio}</option>)}
+          </select>
+        </label>
+        {puede('cargar') && <button type="button" className="crear-anio" onClick={() => { setCreandoAnio(!creandoAnio); setNuevoAnio(String(Math.max(anioActual, ...anios) + 1)); }}><Icono nombre="add" />Crear año</button>}
+        {creandoAnio && <form className="formulario-anio" onSubmit={async event => {
+          event.preventDefault(); setGuardandoAnio(true); setError('');
+          try {
+            const resultado = await api('/anios', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ anio: Number(nuevoAnio) }) });
+            setAniosGuardados(actuales => [...new Set([...actuales, resultado.anio])]);
+            setCreandoAnio(false); abrirCarpeta([String(resultado.anio)]);
+          } catch (err) { setError(err.status === 404 ? 'Reinicia el backend para activar la opción Crear año.' : err.message); } finally { setGuardandoAnio(false); }
+        }}>
+          <label>Nuevo año<input type="number" min="1900" max="9999" step="1" required value={nuevoAnio} onChange={e => setNuevoAnio(e.target.value)} disabled={guardandoAnio} /></label>
+          <div className="acciones"><button type="submit" disabled={guardandoAnio}>{guardandoAnio ? 'Guardando…' : 'Guardar'}</button><button type="button" disabled={guardandoAnio} onClick={() => setCreandoAnio(false)}>Cancelar</button></div>
+        </form>}
+      </div>
+
+        <h2 className="inicio-subtitulo">Explorar carpetas</h2>
+        <nav className="ruta-carpetas" aria-label="Ubicación en el archivo">
+          {['Archivo de Gerencia', ...niveles].map((nivel, i) => <div key={i}>
+            {i > 0 && <span aria-hidden="true">›</span>}
+            {i === niveles.length ? <strong aria-current="page">{etiquetasCarpeta.get(nivel) || nivel}</strong> :
+              <button type="button" onClick={() => abrirCarpeta(niveles.slice(0, i))}>{etiquetasCarpeta.get(nivel) || nivel}</button>}
+          </div>)}
+        </nav>
+        {niveles.length === 3 ? <>
+          {cargandoCarpeta ? <p role="status">Cargando documentos…</p> : dentro.length > 0 && <><h2>Documentos aprobados</h2><p className="suave">Ordenados por número, de menor a mayor.</p><Registros docs={dentro} abrir={setVisor} destacado={destacado} /><div className="fila"><small>{documentosCarpeta.total} documentos</small><div className="acciones"><button disabled={paginaCarpeta===1} onClick={()=>setPaginaCarpeta(p=>p-1)}>Anterior</button><span>Página {paginaCarpeta}</span><button disabled={paginaCarpeta*12>=documentosCarpeta.total} onClick={()=>setPaginaCarpeta(p=>p+1)}>Siguiente</button></div></div></>}
+        </> : seccionesCarpeta.map(([titulo, carpetas]) => <section className="seccion-carpetas" key={titulo}>
+          <h2>{titulo}</h2>
+          <div className="carpetas-archivo">{carpetas.map(item => {
+            const archivados = gruposCarpeta.filter(g => g.carpeta[niveles.length] === item).reduce((n,g)=>n+g.cantidad,0);
+            const porRevisar = pendientesCarpeta.filter(doc => rutaPendiente(doc)[niveles.length] === item).length;
+            return <button type="button" key={item} onClick={() => abrirCarpeta([...niveles, item])}>
+              <span className="carpeta-icono"><Icono nombre="folder_open" /></span>
+              <span className="carpeta-nombre"><strong>{etiquetasCarpeta.get(item) || item}</strong>
+                <small>{archivados || porRevisar ? [archivados && archivados + ' archivados', porRevisar && porRevisar + ' pendientes'].filter(Boolean).join(' · ') : 'Sin documentos'}</small>
+              </span>
+              <span className="carpeta-flecha" aria-hidden="true">›</span>
+            </button>;
+          })}</div>
+        </section>)}
+        {niveles.length === 3 && !cargandoCarpeta && !dentro.length && !pendientesCarpeta.length && <p className="vacio">Todavía no hay documentos en esta carpeta.</p>}
+        {(niveles.length === 0 || pendientesCarpeta.length > 0) && <Pendientes eliminar={puede('aprobar') ? eliminarPendiente : undefined} key={niveles.join('/')} documentos={pendientesCarpeta} ver={setVisor}
+          revisar={doc => { navegar('carga'); abrirDesdeCarga(doc); }} />}
+      </>}
+      {sesion && pantalla === 'carga' && <>
+        <div className="encabezado-carga"><p className="periodo">Archivo documental</p><h1>Carga y revisión</h1><p className="suave">Carga tus PDF: el sistema reconoce el contenido y archiva los documentos identificados.</p></div>
+
+        {revision && <>
+          <button type="button" className="volver-revision" aria-label="Volver a carga y revisión" onClick={() => { if (permitirSalida()) setRevision(null); }}><span className="volver-revision-icono" aria-hidden="true"><Icono nombre="arrow_back" /></span><span>Volver a documentos</span></button>
+          <Revision key={revision.id} doc={revision} docs={docs} abrir={setVisor} puedeAprobar={puede('aprobar')} puedeEditarNombre={puede('cargar')} guardar={guardar} />
+        </>}
+        <div className="espacio-carga" hidden={Boolean(revision)}>
+          {procesando && progresoEnvio.total > 0 && <section className="panel progreso-envio" aria-label="Envío de documentos"><p role="status">Enviando archivos: {progresoEnvio.enviados} de {progresoEnvio.total}. Mantén esta página abierta hasta terminar el envío.</p><progress aria-label="PDF enviados al servidor" max={progresoEnvio.total} value={progresoEnvio.enviados} /></section>}
+          {archivosPorEnviar.length > 0 && !procesando && <p className="aviso"><button type="button" onClick={() => cargarArchivos(archivosPorEnviar)}>Reintentar {archivosPorEnviar.length} PDF sin confirmar</button></p>}
+          {puede('cargar') && <section className="panel panel-carga">
+            <div className="fila titulo-agregar"><h2>Agregar documentos</h2><span className="limite-pdf">PDF · Máx. 20 MiB por archivo</span></div>
+            <input ref={selectorPDF} type="file" accept=".pdf,application/pdf" multiple hidden onChange={cargar} />
+            <input ref={selectorCarpeta} type="file" webkitdirectory="" multiple hidden onChange={cargar} />
+            <div className="zona-carga" data-activa={arrastrando}
+              onDragOver={event => {
+                if (!event.dataTransfer.types.includes('Files')) return;
+                event.preventDefault();
+                event.dataTransfer.dropEffect = procesando ? 'none' : 'copy';
+                setArrastrando(!procesando);
+              }}
+              onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget)) setArrastrando(false); }}
+              onDrop={soltarArchivos}>
+              <span className="zona-carga-icono"><Icono nombre="upload_file" /></span>
+              <div className="zona-carga-texto"><strong>{leyendoCarpeta ? 'Leyendo la carpeta…' : procesando ? 'Enviando tus PDF…' : 'Sube una carpeta completa'}</strong><small>Incluye sus subcarpetas. Solo se enviarán archivos PDF.</small></div>
+              <div className="acciones">
+                <button type="button" className="primario" disabled={procesando || leyendoCarpeta} onClick={() => selectorCarpeta.current.click()}>
+                  <Icono nombre="folder_open" /> Elegir carpeta
+                </button>
+                <button type="button" disabled={procesando || leyendoCarpeta} onClick={() => selectorPDF.current.click()}>
+                  <Icono nombre="add" /> Elegir PDF
+                </button>
+              </div>
+            </div>
+            {seleccionCarga && !procesando && <section className="seleccion-carpeta" aria-label="Carpeta lista para subir">
+              <div className="fila"><div><h3>{seleccionCarga.nombre}</h3><p><strong>{seleccionCarga.archivos.length} PDF</strong> · {(seleccionCarga.bytes/1024/1024).toFixed(1)} MiB · Listos para subir</p></div>
+                <button className="primario" type="button" onClick={()=>cargarArchivos(seleccionCarga.archivos)}>Subir {seleccionCarga.archivos.length} PDF</button></div>
+              {(seleccionCarga.otros>0||seleccionCarga.grandes>0)&&<p className="aviso">Se omitirán {seleccionCarga.otros} archivos que no son PDF y {seleccionCarga.grandes} PDF que superan 20 MiB.</p>}
+              <details><summary>Ver archivos seleccionados</summary><ul>{seleccionCarga.archivos.slice(0,20).map((f,i)=><li key={i}>{f.webkitRelativePath||rutasCarga.current.get(f)||f.name}</li>)}</ul>{seleccionCarga.archivos.length>20&&<p>Y {seleccionCarga.archivos.length-20} PDF más.</p>}</details>
+              <button className="cancelar-seleccion" type="button" onClick={()=>setSeleccionCarga(null)}>Cancelar selección</button>
+            </section>}
+            <div className="ayuda-carga"><Icono nombre="auto_awesome" /><span>El OCR y el archivo son automáticos para revisores y administradores. Solo los documentos con datos incompletos o contradictorios quedan pendientes.</span></div>
+            {puede('aprobar') && <details className="filtros-busqueda opciones-carga">
+              <summary>Opciones de clasificación{movimientoLote && ' · ' + movimientoLote}</summary>
+              <label className="movimiento-lote">Usar cuando el sistema no pueda identificar el movimiento
+              <select value={movimientoLote} disabled={procesando} onChange={e => setMovimientoLote(e.target.value)}>
+                <option value="">Dejar que el sistema lo determine</option><option>Recibido</option><option>Emitido</option>
+              </select>
+              </label>
+            </details>}
+          </section>}
+          {lote.length > 0 && <ResultadoLote key={carga.id} lote={lote} total={carga.total} procesando={procesando} abrir={abrirDesdeCarga} />}
+          {puede('cargar') && <ProteccionInterfaz><CargasServidor api={api} actualizar={recargar} version={carga.id} /></ProteccionInterfaz>}
+          <ProteccionInterfaz><Pendientes eliminar={puede('aprobar') ? eliminarPendiente : undefined} documentos={pendientes} ver={setVisor} revisar={abrirDesdeCarga}
+            vacio="Estás al día. Aquí aparecerán los documentos que necesitan revisión."
+            clasificar={puede('aprobar') ? clasificarPendientes : undefined} procesando={procesando} /></ProteccionInterfaz>
+        </div>
+      </>}
+      {sesion && pantalla === 'avance' && <Avance api={api} user={user} />}
+      {sesion && pantalla === 'expedientes' && <Expedientes api={api} user={user} abrir={async id=>{try{setVisor(await api('/documentos/'+id));}catch(e){setError(e.message);}}} />}
+      {sesion && pantalla === 'gestion' && user.rol === 'admin' && <Gestion api={api} user={user} alRestaurar={recargar} />}
+      {sesion && pantalla === 'asistente' && <AsistenteArchivo api={api} alAbrir={async(id,pagina)=>{try{const doc=await api('/documentos/'+id);setVisor({...doc,_paginaInicial:pagina});}catch(e){setError(e.message);}}}/>}
+    </main>
+    </div>
+    {visor && <DocumentoModal key={visor.id} doc={visor} abrir={setVisor} cerrar={() => setVisor(null)} renombrar={visor.estado === 'pendiente' ? puede('cargar') : puede('aprobar')} alRenombrar={async doc => {setVisor(doc);await recargar();}} editar={puede('aprobar') ? doc => {setVisor(null);setRevision(doc);navegar('carga');} : null} />}
+  </>;
+}
+
+createRoot(document.getElementById('root')).render(<ProteccionInterfaz><App /></ProteccionInterfaz>);
+

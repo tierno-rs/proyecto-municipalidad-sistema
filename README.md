@@ -1,0 +1,78 @@
+# Archivo Digital de Gerencia de Tamburco
+
+Aplicación React y FastAPI para registrar, revisar y consultar documentos PDF de la Gerencia Municipal. Las fichas, usuarios y sesiones se almacenan en MySQL o MariaDB. Los PDF originales se guardan en backend/data/pdf y se identifican por su SHA-256.
+
+## Ejecutar en Visual Studio Code
+
+Activa MySQL en XAMPP. La conexión se configura en backend/.env y el ejemplo está en backend/.env.example. Configuración local actual:
+
+- Servidor 127.0.0.1 y puerto 3306.
+- Base sgd_tamburco.
+- Usuario root y contraseña vacía, según la configuración confirmada para XAMPP.
+
+En una terminal PowerShell desde la carpeta principal:
+
+```powershell
+backend/.venv/Scripts/python.exe -m pip install -r backend/requirements.txt
+backend/.venv/Scripts/python.exe -m uvicorn app:app --app-dir backend --host 127.0.0.1 --port 8001
+```
+
+En una segunda terminal:
+
+```powershell
+npm.cmd --prefix frontend install
+npm.cmd --prefix frontend run dev -- --port 5174 --strictPort
+```
+
+Abre http://127.0.0.1:5174. También puedes usar la tarea de VS Code **Archivo Digital: iniciar con MySQL**. La base y las tablas se inicializan al arrancar el backend. Reinicia ambos servicios después de cambiar desde la versión anterior.
+
+## Usuarios y permisos
+
+El administrador crea las cuentas, asigna permisos y desactiva usuarios desde **Administración**. Para modificar el rol de una cuenta existente mediante la herramienta de mantenimiento, ejecuta desde la carpeta principal:
+
+```powershell
+backend/.venv/Scripts/python.exe backend/asignar_rol.py correo@ejemplo.gob.pe admin
+```
+
+Sustituye el correo por el de la cuenta existente. Están disponibles los roles consulta, registro, revisor y admin. La contraseña se almacena derivada mediante PBKDF2 SHA-256 y una sal individual. Las sesiones utilizan cookies HttpOnly y se validan desde el backend.
+
+Para restablecer una contraseña, el responsable utiliza este comando e introduce la nueva clave en el diálogo privado de la terminal:
+
+```powershell
+backend/.venv/Scripts/python.exe backend/asignar_rol.py correo@ejemplo.gob.pe consulta --restablecer-clave
+```
+
+Indica el rol que deba conservar la cuenta. La operación cierra sus sesiones existentes. La recuperación mediante correo requiere un servicio de correo adicional y actualmente se realiza por el responsable.
+
+## Conectar desde DBeaver
+
+Selecciona MySQL, configura host localhost, puerto 3306, base sgd_tamburco, usuario root y la contraseña indicada en backend/.env. Prueba la conexión y actualiza el árbol de tablas. El XAMPP instalado utiliza MariaDB 10.4, compatible con esta implementación.
+
+Tablas principales:
+
+- documentos contiene número, año, tipo, movimiento, estado y el registro documental completo.
+- usuarios contiene las cuentas y roles del archivo.
+- sesiones contiene identificadores de sesión derivados y su vencimiento.
+- intentos_acceso controla la frecuencia de intentos de acceso.
+
+El archivo backend/esquema_mysql.sql permite consultar la estructura. El backend crea la base y ejecuta ese esquema.
+
+## Digitalización y uso
+
+Carga varios PDF o elige una carpeta. El sistema extrae los datos y archiva automáticamente las cargas de revisores y administradores cuando identifica datos completos y coherentes. Los casos incompletos o contradictorios quedan pendientes. ARCHIVO_AUTOAPROBAR=0 permite exigir revisión manual. Revisa las fichas pendientes visualizando el PDF y corrigiendo sus campos. Consulta por número exacto, persona, asunto, año o tipo documental. Los duplicados exactos comparten un mismo archivo original.
+
+Para reconocer páginas escaneadas instala Tesseract con el idioma español y reinicia el backend. Cada PDF admite hasta 20 MiB.
+
+## Publicación y respaldo
+
+Al publicar con HTTPS configura ARCHIVO_COOKIE_SECURE=1 y ARCHIVO_ORIGENES con la dirección real de la aplicación. Las credenciales MySQL solo se guardan en el backend. Realiza respaldo de la base sgd_tamburco y de backend/data/pdf conjuntamente para recuperar tanto las fichas como los documentos.
+
+## Verificación
+
+```powershell
+npm.cmd --prefix frontend run build
+backend/.venv/Scripts/python.exe backend/test_gestion.py
+backend/.venv/Scripts/python.exe backend/e2e_ejecutar.py
+```
+
+Las pruebas de integración y de navegador utilizan bases temporales independientes.

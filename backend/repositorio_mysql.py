@@ -1,0 +1,168 @@
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Lock
+from pymysql import MySQLError
+
+from pymysql.err import IntegrityError
+from fastapi import HTTPException
+
+from mysql_db import conexion, inicializar
+from integracion import sincronizar
+
+
+class MySQL:
+    def __init__(self):
+        self._preparado = os.getenv('ARCHIVO_INICIALIZAR', '1') != '1'
+        self._inicio_lock = Lock()
+        try:
+            self.preparar()
+        except MySQLError:
+            pass  # El servidor puede arrancar; la siguiente solicitud reintenta.
+        self.pdf_local = Path(os.getenv('ARCHIVO_DATA', Path(__file__).parent / 'data')) / 'pdf'
+        self.pdf_local.mkdir(parents=True, exist_ok=True)
+
+    def preparar(self):
+        if not self._preparado:
+            with self._inicio_lock:
+                if not self._preparado:
+                    inicializar()
+                    self._preparado = True
+
+    @staticmethod
+    def reservar_codigo(sql, doc):
+        if doc['estado'] != 'aprobado':
+            return
+        ficha = doc['ficha']
+        siglas = re.sub(r'[^\w]', '', ficha.get('siglas', '')).casefold()
+        numero = str(ficha.get('numero', '')).lstrip('0').upper()
+        codigo = [ficha.get('tipo'), numero, ficha.get('anio'), siglas]
+        clave = 'archivo_codigo_' + hashlib.sha256(json.dumps(codigo).encode()).hexdigest()[:45]
+        sql.execute('SELECT GET_LOCK(%s,8) adquirido', (clave,))
+        if not sql.fetchone()['adquirido']:
+            raise HTTPException(409, 'Otra revisión está guardando el mismo código. Reintenta.')
+        # La conexión mantiene el bloqueo hasta después del commit y se cierra.
+        sql.execute("SELECT datos FROM documentos WHERE estado='aprobado' AND tipo=%s AND anio=%s AND id<>%s",
+                    (ficha.get('tipo'), ficha.get('anio'), doc['id']))
+        repetido = any(str((f := json.loads(fila['datos'])['ficha']).get('numero','')).lstrip('0').upper() == numero
+                       and re.sub(r'[^\w]', '', f.get('siglas','')).casefold() == siglas for fila in sql.fetchall())
+        if repetido:
+            raise HTTPException(409, 'Ya existe una ficha aprobada con este código. Revisa si corresponde a un anexo o a otro número.')
+        clave_nombre = 'archivo_nombre_' + hashlib.sha256(doc['nombre'].casefold().encode()).hexdigest()[:45]
+        sql.execute('SELECT GET_LOCK(%s,8) adquirido', (clave_nombre,))
+        if not sql.fetchone()['adquirido']:
+            raise HTTPException(409, 'Otra persona está guardando ese nombre. Reintenta.')
+        sql.execute("SELECT id FROM documentos WHERE estado='aprobado' AND nombre=%s AND id<>%s LIMIT 1 FOR UPDATE", (doc['nombre'],doc['id']))
+        if sql.fetchone():
+            raise HTTPException(409, 'Otro documento aprobado ya tiene ese nombre. Elige un nombre distinto.')
+
+    @staticmethod
+    def valores(doc):
+        ficha = doc.get('ficha', {})
+        return (
+            doc['estado'], doc.get('nombre', ''), ficha.get('tipo') or '',
+            str(ficha.get('numero') or ''), ficha.get('anio') or None,
+            ficha.get('movimiento') or '', doc.get('documento_principal'),
+            json.dumps(doc, ensure_ascii=False), doc['id'],
+        )
+
+    def get(self, clave):
+        with conexion() as sql:
+            sql.execute('SELECT datos FROM documentos WHERE id=%s', (clave,))
+            row = sql.fetchone()
+        return json.loads(row['datos']) if row else None
+
+    def listar(self, estado, incluir_texto, anio=None, tipo='', movimiento=''):
+        with conexion(streaming=True) as sql:
+            filtros, valores = ['estado=%s'], [estado]
+            for campo, valor in (('anio', anio), ('tipo', tipo), ('movimiento', movimiento)):
+                if valor:
+                    filtros.append(campo + '=%s')
+                    valores.append(valor)
+            columna = 'datos' if incluir_texto else "JSON_REMOVE(datos,'$.paginas') AS datos"
+            sql.execute('SELECT ' + columna + ' FROM documentos WHERE ' + ' AND '.join(filtros), valores)
+            for fila in sql:
+                doc = json.loads(fila['datos'])
+                if not incluir_texto:
+                    doc.pop('paginas', None)
+                yield doc
+
+    def paginar(self, estado, pagina, limite, anio=None, tipo='', movimiento='', propietario=None):
+        filtros, valores = ['estado=%s'], [estado]
+        for campo, valor in (('anio',anio),('tipo',tipo),('movimiento',movimiento)):
+            if valor:
+                filtros.append(campo+'=%s');valores.append(valor)
+        if propietario:
+            filtros.append("JSON_UNQUOTE(JSON_EXTRACT(datos,'$.creado_por'))=%s");valores.append(propietario)
+        donde=' AND '.join(filtros)
+        with conexion() as sql:
+            sql.execute('SELECT COUNT(*) total FROM documentos WHERE '+donde,valores)
+            total=sql.fetchone()['total']
+            sql.execute("SELECT JSON_REMOVE(datos,'$.paginas') datos FROM documentos WHERE "+donde+" ORDER BY CASE WHEN numero REGEXP '^[0-9]+' THEN 0 ELSE 1 END, CAST(SUBSTRING_INDEX(numero,'-',1) AS UNSIGNED), CASE WHEN LOCATE('-',numero)>0 THEN SUBSTRING(numero,LOCATE('-',numero)+1) ELSE '' END, anio,tipo,id LIMIT %s OFFSET %s",(*valores,limite,(pagina-1)*limite))
+            return [json.loads(f['datos']) for f in sql.fetchall()],total
+
+    def crear(self, doc, contenido):
+        doc['version'] = 1
+        clave = doc['id']
+        if not re.fullmatch(r'[a-f0-9]{64}', clave) or hashlib.sha256(contenido).hexdigest() != clave:
+            raise ValueError('El PDF no corresponde al identificador del documento.')
+        # El PDF se publica antes del registro. Reintentos y cargas idénticas
+        # escriben los mismos bytes y nunca dejan una ficha apuntando a un archivo parcial.
+        with NamedTemporaryFile(dir=self.pdf_local, delete=False) as temporal:
+            ruta = Path(temporal.name)
+            temporal.write(contenido)
+        try:
+            ruta.replace(self.pdf_local / clave)
+        finally:
+            ruta.unlink(missing_ok=True)
+        try:
+            with conexion() as sql:
+                self.reservar_codigo(sql, doc)
+                sql.execute(
+                    'INSERT INTO documentos (estado,nombre,tipo,numero,anio,movimiento,documento_principal,datos,id) '
+                    'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)', self.valores(doc),
+                )
+                sincronizar(sql, doc, self.pdf_local, actor=doc.get('creado_por'), accion='carga')
+        except IntegrityError as error:
+            if error.args[0] == 1062:
+                return False
+            raise
+        return True
+
+    def guardar_pendiente(self, doc, actor=None, motivo=''):
+        return self.guardar(doc, 'pendiente', actor, motivo)
+
+    def guardar(self, doc, estado, actor=None, motivo='', accion=None):
+        with conexion() as sql:
+            self.reservar_codigo(sql, doc)
+            sql.execute('SELECT estado,datos FROM documentos WHERE id=%s FOR UPDATE', (doc['id'],))
+            actual = sql.fetchone()
+            anterior = json.loads(actual['datos']) if actual else None
+            if not actual or actual['estado'] != estado or anterior.get('version', 0) != doc.get('version', 0):
+                return False
+            doc['version'] = anterior.get('version', 0) + 1
+            sql.execute(
+                'UPDATE documentos SET estado=%s,nombre=%s,tipo=%s,numero=%s,anio=%s,'
+                'movimiento=%s,documento_principal=%s,datos=%s WHERE id=%s', self.valores(doc),
+            )
+            sincronizar(sql, doc, self.pdf_local, anterior, actor,
+                        accion or ('correccion' if estado == 'aprobado' else 'aprobacion' if doc['estado'] == 'aprobado' else 'lectura'), motivo)
+        return True
+
+    def pdf(self, clave):
+        if not re.fullmatch(r'[a-f0-9]{64}', clave):
+            raise FileNotFoundError('Identificador de PDF inválido.')
+        return (self.pdf_local / clave).read_bytes()
+
+    def existe_nombre(self, nombre):
+        with conexion() as sql:
+            sql.execute("SELECT 1 FROM documentos WHERE estado='aprobado' AND nombre=%s LIMIT 1", (nombre,))
+            return sql.fetchone() is not None
+
+    def vinculados(self, principal):
+        with conexion() as sql:
+            sql.execute("SELECT datos FROM documentos WHERE estado='vinculado' AND documento_principal=%s", (principal,))
+            return [json.loads(row['datos']) for row in sql.fetchall()]

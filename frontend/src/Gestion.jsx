@@ -1,0 +1,111 @@
+import { Papelera } from './Operaciones';
+import React, { useEffect, useRef, useState } from 'react';
+
+const json = (method, body) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+function ClaveVisible({ titulo }) {
+  const [visible, setVisible] = useState(false);
+  return <label>{titulo}<span className="clave-usuario-visible"><input name="clave" type={visible ? 'text' : 'password'} minLength={8} maxLength={256} autoComplete="new-password" required /><button type="button" aria-label={visible ? 'Ocultar contraseña' : 'Mostrar contraseña'} aria-pressed={visible} onClick={() => setVisible(v => !v)}><span className="material-symbols-outlined" aria-hidden="true">{visible ? 'visibility_off' : 'visibility'}</span></button></span></label>;
+}
+
+export function Historial({ api, id }) {
+  const [filas, setFilas] = useState([]);
+  const [error, setError] = useState('');
+  useEffect(() => { const c = new AbortController(); api(`/documentos/${id}/historial`, { signal: c.signal }).then(setFilas).catch(e => { if (!c.signal.aborted) setError(e.message); }); return () => c.abort(); }, [id]);
+  return <details className="historial-ficha"><summary>Historial de la ficha ({filas.length})</summary>
+    {error && <p role="alert" className="error">{error}</p>}
+    {!filas.length && <p className="suave">No hay revisiones registradas. Los cambios anteriores a esta actualización no tienen historial.</p>}
+    {filas.map(f => <article key={f.id}><strong>{f.accion} · {f.usuario || 'Sistema'}</strong><small>{f.creado} UTC</small>
+      <p>{f.observaciones}</p><dl>{Object.entries(f.datos_nuevos).filter(([k,v]) => f.datos_anteriores[k] !== v).map(([k,v]) => <div key={k}><dt>{k}</dt><dd>{String(f.datos_anteriores[k] ?? 'Sin dato')} → {String(v ?? 'Sin dato')}</dd></div>)}</dl>
+    </article>)}
+  </details>;
+}
+
+export function Gestion({ api, user, alRestaurar }) {
+  const [tab, setTab] = useState('usuarios');
+  const [usuarios, setUsuarios] = useState([]);
+  const [auditoria, setAuditoria] = useState({ items: [], total: 0 });
+  const [pagina, setPagina] = useState(1);
+  const [catalogos, setCatalogos] = useState({});
+  const [respaldos, setRespaldos] = useState([]);
+  const [salud, setSalud] = useState(null);
+  const [error, setError] = useState('');
+  const [aviso, setAviso] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [claveUsuario, setClaveUsuario] = useState(null);
+  const [editar, setEditar] = useState(null);
+  const [filtroUsuario, setFiltroUsuario] = useState('');
+
+  async function cargar() {
+    setError('');
+    try {
+      if (tab === 'usuarios') setUsuarios(await api('/gestion/usuarios'));
+      if (tab === 'auditoria') { setAuditoria(await api(`/gestion/auditoria?pagina=${pagina}&usuario_id=${encodeURIComponent(filtroUsuario)}`)); setUsuarios(await api('/gestion/usuarios')); };
+      if (tab === 'catalogos') setCatalogos(await api('/gestion/catalogos'));
+      if (tab === 'respaldos') { setRespaldos(await api('/gestion/respaldos')); setSalud(await api('/salud')); }
+    } catch (e) { setError(e.message); }
+  }
+  useEffect(() => { cargar(); }, [tab, pagina, filtroUsuario]);
+  async function accion(fn) { setBusy(true); setError(''); setAviso(''); try { const r = await fn(); setAviso(r.mensaje || 'Cambios guardados.'); await cargar(); } catch(e) { setError(e.message); } finally { setBusy(false); } }
+  return <><h1>Administración</h1><div className="acciones gestion-tabs" role="group" aria-label="Administración">
+    {[['usuarios','Usuarios'],['auditoria','Bitácora'],['papelera','Papelera'],['catalogos','Catálogos'],['respaldos','Respaldos y estado']].map(([k,v]) => <button key={k} aria-pressed={tab === k} onClick={() => { setTab(k); setAviso(''); setClaveUsuario(null); }}>{v}</button>)}
+  </div>{error && <p role="alert" className="error">{error}</p>}{aviso && <p role="status" className="destino">{aviso}</p>}
+    {tab === 'papelera' && <Papelera api={api} alRestaurar={alRestaurar} />}
+    {tab === 'usuarios' && <section className="panel"><h2>Cuentas y permisos</h2><p className="suave">Los cambios de permisos y contraseña cierran las sesiones de la cuenta afectada.</p>
+      <button className="primario" disabled={busy} onClick={() => setEditar({nombre:'',correo:'',rol:'consulta',activo:true})}>Crear usuario</button>
+      <p className="suave">Consulta: leer documentos · Registro: cargar · Revisor: cargar y aprobar · Administrador: acceso completo y cuentas.</p>
+      <div className="tabla-scroll"><table className="tabla-gestion"><thead><tr><th>Usuario</th><th>Permisos</th><th>Estado</th><th>Acciones</th></tr></thead><tbody>{usuarios.map(u => <tr key={u.id}>
+        <td><strong>{u.nombre}</strong><small>{u.correo}</small></td><td>{u.rol}</td><td><span className="estado">{u.activo ? 'Activo' : 'Desactivado'}</span></td>
+        <td><div className="acciones"><button disabled={busy} onClick={() => setEditar({...u})}>Editar usuario</button><button disabled={busy || u.id === user.uid} onClick={() => { if(window.confirm(`${u.activo ? 'Desactivar' : 'Activar'} a ${u.nombre}${u.activo ? ' y cerrar sus sesiones' : ''}?`)) accion(() => api(`/gestion/usuarios/${u.id}`,json('PATCH',{rol:u.rol,activo:!u.activo}))); }}>{u.activo ? 'Desactivar' : 'Activar'}</button><button disabled={busy} onClick={() => setClaveUsuario(u)}>Restablecer contraseña</button></div></td>
+      </tr>)}</tbody></table></div>
+      {editar && <form className="panel formulario-clave" onSubmit={e => { e.preventDefault(); const d=new FormData(e.currentTarget); const datos={nombre:d.get('nombre'),correo:d.get('correo'),rol:d.get('rol')}; if(editar.id) datos.activo=Boolean(editar.activo); else datos.clave=d.get('clave'); accion(async () => { const r=await api('/gestion/usuarios'+(editar.id ? '/'+editar.id : ''),json(editar.id ? 'PATCH':'POST',datos)); setEditar(null); return r; }); }} key={editar.id || 'nuevo'}>
+        <h3>{editar.id ? 'Editar usuario' : 'Crear usuario'}</h3>
+        <label>Nombre completo<input name="nombre" defaultValue={editar.nombre} minLength={2} maxLength={120} required /></label>
+        <label>Correo electrónico<input name="correo" type="email" defaultValue={editar.correo} maxLength={254} required /></label>
+        <label>Permisos<select name="rol" defaultValue={editar.rol}>{['pendiente','consulta','registro','revisor','admin'].filter(r => editar.id || r !== 'pendiente').map(r=><option key={r}>{r}</option>)}</select></label>
+        {!editar.id && <ClaveVisible titulo="Contraseña inicial" />}
+        <div className="acciones"><button className="primario" disabled={busy}>Guardar usuario</button><button type="button" disabled={busy} onClick={() => setEditar(null)}>Cancelar</button></div>
+      </form>}
+      {claveUsuario && <form className="panel formulario-clave" onSubmit={e => { e.preventDefault(); const clave = new FormData(e.currentTarget).get('clave'); accion(async () => { const r = await api(`/gestion/usuarios/${claveUsuario.id}/clave`, json('POST', { clave })); setClaveUsuario(null); return r; }); }}>
+        <h3>Contraseña nueva · {claveUsuario.nombre}</h3><label>Nueva contraseña<input name="clave" type="password" minLength={8} maxLength={256} autoComplete="new-password" required /></label><div className="acciones"><button className="primario" disabled={busy}>Restablecer y cerrar sus sesiones</button><button type="button" onClick={() => setClaveUsuario(null)}>Cancelar</button></div>
+      </form>}
+    </section>}
+    {tab === 'auditoria' && <section className="panel"><h2>Bitácora de usuarios</h2><p className="suave">Consulta quién realizó cada acción y los datos modificados. Las contraseñas no se registran.</p><label>Filtrar por usuario<select value={filtroUsuario} onChange={e => {setFiltroUsuario(e.target.value);setPagina(1);}}><option value="">Todos los usuarios</option>{usuarios.map(u=><option key={u.id} value={u.id}>{u.nombre} · {u.correo}</option>)}</select></label><button disabled={busy} onClick={cargar}>Actualizar bitácora</button>{!auditoria.items.length && <p>No hay acciones para este filtro.</p>}<div className="tabla-scroll"><table className="tabla-gestion"><thead><tr><th>Fecha y hora (Perú)</th><th>Usuario</th><th>Acción</th><th>Detalle</th></tr></thead><tbody>{auditoria.items.map(f => <tr key={f.id}><td>{new Date(f.creado + (/[Z+]/.test(f.creado) ? '' : 'Z')).toLocaleString('es-PE',{timeZone:'America/Lima'})}</td><td>{f.usuario || 'Sistema'}</td><td>{{crear_usuario:'Creó un usuario',editar_usuario:'Editó un usuario',permisos_cuenta:'Cambió permisos',inicio_sesion:'Inició sesión',cierre_sesion:'Cerró sesión',restablecer_clave:'Restableció la contraseña'}[f.accion] || f.accion.replaceAll('_',' ')}</td><td><details><summary>{f.entidad}</summary><p className="dato-largo">{f.entidad_id}</p><pre>{JSON.stringify(f.detalle,null,2)}</pre></details></td></tr>)}</tbody></table></div><div className="fila"><small>{auditoria.total} acciones</small><div className="acciones"><button disabled={pagina === 1} onClick={() => setPagina(pagina-1)}>Anterior</button><span>{pagina}</span><button disabled={pagina * 30 >= auditoria.total} onClick={() => setPagina(pagina+1)}>Siguiente</button></div></div></section>}
+    {tab === 'catalogos' && <div className="gestion-catalogos">{Object.entries(catalogos).map(([tabla,filas]) => <section className="panel" key={tabla}><h2>{{areas:'Áreas',ubicaciones_fisicas:'Ubicaciones físicas',tipos_documentales:'Tipos documentales'}[tabla]}</h2><ul>{filas.map(f => <li key={f.id}>{f.nombre || f.codigo}<small>{f.siglas || f.observaciones || f.descripcion}</small></li>)}</ul>{tabla !== 'tipos_documentales' && <form onSubmit={e => { e.preventDefault(); const form=e.currentTarget; const d=new FormData(form); accion(async () => { const r=await api(`/gestion/catalogos/${tabla}`,json('POST',{nombre:d.get('nombre'),detalle:d.get('detalle')})); form.reset();return r; }); }}><label>{tabla === 'areas' ? 'Nombre del área' : 'Código de ubicación'}<input name="nombre" maxLength={80} required /></label><label>{tabla === 'areas' ? 'Siglas' : 'Descripción'}<input name="detalle" maxLength={40} /></label><button disabled={busy}>Agregar</button></form>}</section>)}</div>}
+    {tab === 'respaldos' && <section className="panel"><h2>Respaldo del sistema</h2><p>Incluye MySQL, los PDF y los archivos pendientes de procesamiento. Guárdalo también en otro disco.</p>{salud && <p className="destino">{salud.base_datos} disponible · OCR {salud.ocr_disponible ? 'disponible' : 'no instalado'}</p>}<button className="primario" disabled={busy} onClick={() => accion(() => api('/gestion/respaldos', { method:'POST' }))}>{busy ? 'Creando respaldo…' : 'Crear respaldo completo'}</button><ul>{respaldos.map(r => <li key={r.nombre}><a href={'/api/gestion/respaldos/' + encodeURIComponent(r.nombre)} download>{r.nombre}</a><small>{(r.bytes / 1024 / 1024).toFixed(1)} MiB</small></li>)}</ul><p className="suave">La restauración se hace en una base nueva mediante la herramienta del servidor, sin sobrescribir la base activa.</p></section>}
+  </>;
+}
+
+export function CargasServidor({ api, actualizar, version }) {
+  const firmaAnterior = useRef(null);
+  const [lotes, setLotes] = useState([]);
+  const [seleccion, setSeleccion] = useState(null);
+  const [detalle, setDetalle] = useState(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let activa=true, consultando=false;
+    async function refrescar() {
+      if (consultando) return;
+      consultando=true;
+      try {
+        const lista = await api('/lotes');
+        if (!activa) return;
+        setLotes(lista);
+        const firma = lista.map(l => `${l.id}:${l.procesados}:${l.fallidos}`).join('|');
+        if (firmaAnterior.current !== null && firmaAnterior.current !== firma) await actualizar();
+        firmaAnterior.current = firma;
+        if (seleccion) { const d = await api('/lotes/' + seleccion); if(activa) setDetalle(d); }
+      } catch(e) { if(activa) setError(e.message); }
+      finally { consultando=false; }
+    }
+    refrescar(); const timer=setInterval(refrescar,4000);
+    return () => { activa=false;clearInterval(timer); };
+  }, [seleccion,version]);
+  async function ejecutar(accion) {setBusy(true);setError('');try {await api(`/lotes/${seleccion}/${accion}`,{method:'POST'});setDetalle(await api('/lotes/'+seleccion));await actualizar();}catch(e){setError(e.message);}finally{setBusy(false);}}
+  if (!lotes.length && !error) return null;
+  const activos=lotes.filter(l=>l.estado==='procesando');
+  return <>{activos.length>0 && <section className="panel estado-carga-automatica" aria-label="Reconocimiento automático"><h2>Reconociendo y archivando tus documentos</h2><p role="status">{activos.reduce((n,l)=>n+l.procesados+l.fallidos,0)} de {activos.reduce((n,l)=>n+l.total_archivos,0)} PDF procesados. Ya puedes continuar usando el sistema.</p><progress aria-label="PDF procesados en el servidor" max={activos.reduce((n,l)=>n+l.total_archivos,0)||1} value={activos.reduce((n,l)=>n+l.procesados+l.fallidos,0)}/></section>}<details className="panel historial-cargas"><summary><span className="material-symbols-outlined" aria-hidden="true">history</span><span><strong>Historial de cargas</strong><small>Consulta el progreso o reintenta archivos con errores</small></span><span className="historial-cantidad">{lotes.length} cargas</span></summary><div className="historial-cuerpo"><div className="fila"><p className="suave">Las cargas continúan procesándose en el servidor.</p><button type="button" onClick={actualizar}>Actualizar</button></div>{error && <p className="error" role="alert">{error}</p>}<label>Lote<select value={seleccion || ''} onChange={e=>{setSeleccion(e.target.value);setDetalle(null);}}><option value="">Seleccionar una carga</option>{lotes.map(l=><option key={l.id} value={l.id}>#{l.id} · {l.nombre} · {l.estado} · {l.procesados}/{l.total_archivos}</option>)}</select></label>
+    {detalle && <><p>{detalle.procesados} procesados · {detalle.duplicados} duplicados · {detalle.fallidos} fallidos</p><progress max={detalle.total_archivos || 1} value={detalle.procesados + detalle.fallidos} /><div className="acciones">{detalle.estado === 'pendiente' && <button disabled={busy} onClick={()=>ejecutar('iniciar')}>Procesar archivos recibidos</button>}{detalle.fallidos > 0 && <button disabled={busy} onClick={()=>ejecutar('reintentar')}>Reintentar fallidos</button>}</div><ul className="carga-servidor-lista">{detalle.archivos.map(a=><li key={a.id}><span>{a.origen}</span><small>{a.estado}{a.duplicado ? ' · PDF duplicado' : ''}</small>{a.sugerencia_nombre?.nombre && <small>Nombre sugerido: {a.sugerencia_nombre.nombre}{a.sugerencia_nombre.requiere_revision ? ' · Verificar en el PDF' : ''}</small>}{a.error && <p className="error">{a.error}</p>}</li>)}</ul></>}
+  </div></details></>;
+}

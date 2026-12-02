@@ -1,0 +1,19 @@
+{
+  "name": "archivo-tamburco",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --configLoader native",
+    "build": "vite build --configLoader native",
+    "test:e2e": "..\\backend\\.venv\\Scripts\\python.exe ..\\backend\\e2e_ejecutar.py"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.1",
+    "vite": "^6.4.0"
+  }
+}
