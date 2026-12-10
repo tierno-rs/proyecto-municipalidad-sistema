@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory(prefix='archivo_e2e_') as temporal:
         fixture=Path(temporal)/'CARTA-987-2026.pdf';fixture.write_bytes(escaneado())
         entorno={**os.environ,'E2E_FIXTURE':str(fixture)}
         with (RAIZ/'backend/data/e2e-servidor.log').open('w',encoding='utf-8') as log:
-            servidor=subprocess.Popen([sys.executable,'-m','uvicorn','app:app','--app-dir','backend','--host','127.0.0.1','--port','8766'],env=entorno,stdout=log,stderr=log)
+            servidor=subprocess.Popen([sys.executable,'-m','uvicorn','app:app','--app-dir','backend','--host','127.0.0.1','--port','8766','--no-server-header'],env=entorno,stdout=log,stderr=log)
             for _ in range(60):
                 if servidor.poll() is not None:raise RuntimeError('El servidor E2E no pudo iniciarse. Revisa e2e-servidor.log.')
                 try:

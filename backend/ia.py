@@ -34,6 +34,11 @@ def modelo():
     return os.getenv('IA_MODELO', 'gemma3:4b')
 
 
+def modelo_ocr():
+    """Modelo visual para transcribir texto tapado (fecha bajo el sello); por defecto el general."""
+    return os.getenv('IA_MODELO_OCR') or modelo()
+
+
 def habilitada():
     return os.getenv('IA_HABILITADA','1') == '1'
 
@@ -62,8 +67,9 @@ def peticion(ruta, datos=None, timeout=5):
         raise HTTPException(502,'La IA devolvió una respuesta que no se pudo validar.') from error
 
 
-def generar(instrucciones, contenido, esquema, imagen=None):
-    if ':cloud' in modelo():
+def generar(instrucciones, contenido, esquema, imagen=None, nombre_modelo=None):
+    nombre_modelo = nombre_modelo or modelo()
+    if ':cloud' in nombre_modelo:
         raise HTTPException(503,'Configura un modelo descargado para ejecución local.')
     mensaje={'role':'user','content':contenido}
     if imagen:
@@ -71,7 +77,7 @@ def generar(instrucciones, contenido, esquema, imagen=None):
     if not _modelo_ocupado.acquire(timeout=3):
         raise HTTPException(429,'La IA está atendiendo otra consulta. Espera un momento y vuelve a intentarlo.')
     try:
-        salida=peticion('/api/chat',{'model':modelo(),'stream':False,'keep_alive':'5m',
+        salida=peticion('/api/chat',{'model':nombre_modelo,'stream':False,'keep_alive':'5m',
                  'messages':[{'role':'system','content':instrucciones},mensaje],
                  'format':esquema.model_json_schema(),
                  'options':{'temperature':0,'num_ctx':8192,'num_predict':1400}},
@@ -82,6 +88,23 @@ def generar(instrucciones, contenido, esquema, imagen=None):
         return esquema.model_validate_json(salida['message']['content'])
     except (ValidationError,KeyError,TypeError) as error:
         raise HTTPException(502,'La IA no devolvió el formato esperado. Reintenta el análisis.') from error
+
+
+class LineaFecha(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    linea:str=Field(max_length=200)
+
+
+INSTRUCCION_LINEA_FECHA=('Transcribe literalmente la línea de texto impreso con letra negra normal que empieza con "Tamburco," '
+    '(lugar y fecha de una carta). Ignora el sello rectangular superpuesto y sus números. Responde solo esa línea. '
+    'Si en la imagen no hay ninguna línea que empiece con "Tamburco", responde exactamente NINGUNA. No completes ni adivines.')
+
+
+def transcribir_linea_fecha(imagen_png_base64):
+    """Lee con el modelo visual local la línea «Tamburco, … de … del …» de un recorte de cabecera.
+    Devuelve el texto leído; lectura.fecha_con_ia decide si se puede confiar en él."""
+    return generar('Eres un transcriptor exacto de documentos escaneados. No inventes texto.',
+                   INSTRUCCION_LINEA_FECHA, LineaFecha, imagen_png_base64, modelo_ocr()).linea
 
 
 def normal(texto):
@@ -303,9 +326,9 @@ def estado(usuario:Usuario):
     try:
         modelos=peticion('/api/tags').get('models',[])
         disponible=any(m.get('name')==modelo() or m.get('model')==modelo() for m in modelos)
-        return {'disponible':disponible,'modelo':modelo(),'local':True,'mensaje':'IA visual local lista' if disponible else 'Falta descargar el modelo '+modelo()}
+        return {'disponible':disponible,'habilitada':True,'modelo':modelo(),'local':True,'mensaje':'IA visual local lista' if disponible else 'Falta descargar el modelo '+modelo()}
     except HTTPException as error:
-        return {'disponible':False,'modelo':modelo(),'local':True,'mensaje':str(error.detail)}
+        return {'disponible':False,'habilitada':habilitada(),'modelo':modelo(),'local':True,'mensaje':str(error.detail)}
 
 
 @router.get('/documentos/{clave}')
@@ -342,6 +365,9 @@ def responder(pregunta,documentos):
     for indice,doc in enumerate(documentos,1):
         paginas=contextos(doc,4,12000//max(1,len(documentos)))
         titulo=doc.get('evidencia',{}).get('titulo_documento',{}).get('linea','')
+        tipo=normal((doc.get('ficha') or {}).get('tipo') or '').split()
+        if tipo and tipo[0][:5] not in normal(titulo):
+            titulo=''  # Una línea leída como título que no nombra el tipo (p. ej. «N* Exp. SIAF…») confunde al modelo.
         referencias=fragmentos(paginas,titulo)
         fuentes[doc['id']]=(doc,paginas,referencias)
         alias='D'+str(indice);fuentes[alias]=(doc,paginas,referencias)
@@ -350,14 +376,23 @@ def responder(pregunta,documentos):
     respuesta=generar(REGLAS+'Responde solo sobre los fragmentos suministrados. Cada afirmación requiere documento_id exacto (D1, D2, etc.), página y cita. '
                       'Responde de forma breve y concreta únicamente a lo preguntado. No copies fragmentos enteros ni añadas autores o listas no solicitadas. '
                       'Si se solicita el título, usa solo el título literal, sin autores. '
+                      'Cada afirmación debe responder directamente la pregunta con una oración propia: si se pide un monto, una fecha o un nombre, la afirmación lo dice. '
                       'En cita devuelve el identificador del fragmento, como P01-F001, sin copiar ni reconstruir su texto. Si no consta, devuelve afirmaciones vacías.',
                       json.dumps({'pregunta':pregunta,'documentos':contexto},ensure_ascii=False),Contestacion)
     afirmaciones=[]
+    claves_pregunta={t for t in normal(pregunta).split() if t not in VACIAS and len(t)>=4}
     for a in respuesta.afirmaciones:
         fuente=fuentes.get(a.documento_id)
-        if not fuente and not a.documento_id and len(documentos)==1:
-            fuente=fuentes.get('D1')
+        if not fuente:
+            # El modelo a veces omite el documento: vale el único cuya cita existe, o el que más comparte con la respuesta.
+            posibles=[fuentes['D'+str(i)] for i in range(1,len(documentos)+1)
+                      if resolver_cita(a.cita,a.pagina,fuentes['D'+str(i)][1],fuentes['D'+str(i)][2])]
+            palabras=set(normal(a.texto).split())
+            if posibles:
+                fuente=max(posibles,key=lambda f:len(palabras & set(normal(resolver_cita(a.cita,a.pagina,f[1],f[2])[1]).split())))
         referencia=resolver_cita(a.cita,a.pagina,fuente[1],fuente[2]) if fuente else None
+        if referencia and len(documentos)>1 and claves_pregunta and not claves_pregunta & set(normal(a.texto+' '+referencia[1]).split()):
+            continue  # Fragmento copiado que no tiene relación con lo preguntado.
         if referencia:
             afirmaciones.append({**a.model_dump(),'pagina':referencia[0],'cita':referencia[1],
                                  'documento_id':fuente[0]['id'],'nombre':fuente[0].get('nombre') or fuente[0]['original']})
@@ -376,22 +411,69 @@ class PlanBusqueda(BaseModel):
     terminos:list[Annotated[str,Field(max_length=80)]]=Field(min_length=1,max_length=8)
 
 
+VACIAS=set('a al ante como con cual cuales cuando de del el en entre es esta este fue la las le les lo los mas me mi no o para por que quien quienes se segun ser si sin sobre su sus un una uno y ya hay tiene tuvo cuanto cuanta cuantos cuantas donde dame dime documento documentos archivo'.split())
+_INDICE={'clave':None,'docs':[]}
+
+
+def _indice_archivo():
+    """Texto normalizado de cada documento aprobado; se recalcula solo si cambió algún documento."""
+    docs=list(_repo.listar('aprobado',True))
+    clave=hashlib.sha256('|'.join(f"{d['id']}:{d.get('version',0)}" for d in docs).encode()).hexdigest()
+    if _INDICE['clave']!=clave:
+        _INDICE['docs']=[(d,normal(' '.join([d.get('nombre') or '',d.get('original') or '',json.dumps(d.get('ficha',{}),ensure_ascii=False)])),
+                          normal(' '.join(d.get('paginas',[])))) for d in docs]
+        _INDICE['clave']=clave
+    return _INDICE['docs']
+
+
+def elegir_documentos(pregunta,terminos_ia,limite=4):
+    """Los documentos que mejor responden: pesa más los términos raros (un número, un apellido)
+    que los comunes («servicio», «contrato»), y mucho más un código exacto como «orden de servicio 0311»."""
+    import math
+    indice=_indice_archivo()
+    if not indice:return []
+    propias=[t for t in normal(pregunta).split() if t not in VACIAS and (len(t)>=3 or t.isdigit())]
+    terminos=list(dict.fromkeys([*propias,*(normal(t) for t in terminos_ia if len(normal(t))>=3)]))
+    total=len(indice)
+    def presente(t,texto):
+        return re.search(r'(?<!\w)'+re.escape(t)+r'(?!\w)',texto) is not None
+    pesos={}
+    for t in terminos:
+        df=sum(1 for _,meta,texto in indice if presente(t,meta) or presente(t,texto))
+        if df and (df==1 or df<=total*.35):  # Un término que está en más de un tercio del archivo no distingue nada.
+            pesos[t]=math.log(1+total/df)
+    numeros=[n.lstrip('0') for n in re.findall(r'\d{2,6}',normal(pregunta)) if not re.fullmatch(r'(?:19|20)\d\d',n)]
+    puntuados=[]
+    for doc,meta,texto in indice:
+        puntos=sum(p*(3 if presente(t,meta) else 1) for t,p in pesos.items() if presente(t,meta) or presente(t,texto))
+        numero=str(doc.get('ficha',{}).get('numero') or '').lstrip('0')
+        exacto=False
+        if numero and numero in numeros:
+            puntos+=25
+            tipo=normal(doc.get('ficha',{}).get('tipo') or '')
+            if tipo and tipo in normal(pregunta):
+                puntos+=25;exacto=True
+        if puntos>0:puntuados.append((puntos,doc,exacto))
+    puntuados.sort(key=lambda par:par[0],reverse=True)
+    if any(exacto for *_,exacto in puntuados):
+        # La pregunta nombra un documento concreto («orden de servicio 0311»): solo ese, para no mezclar datos de otros.
+        puntuados=[par for par in puntuados if par[2]]
+    if puntuados:
+        # Con un modelo pequeño, menos documentos y más pertinentes dan mejores respuestas:
+        # se descartan los que puntúan menos de la mitad que el mejor.
+        mejor=puntuados[0][0]
+        puntuados=[par for par in puntuados if par[0]>=mejor*.5]
+    elegidos=[]
+    for _,doc,_ in puntuados[:limite]:
+        paginas=list(enumerate(doc.get('paginas',[]),1))
+        paginas.sort(key=lambda p:sum(w for t,w in pesos.items() if presente(t,normal(p[1]))),reverse=True)
+        doc=dict(doc);doc['_paginas_elegidas']={i:t for i,t in paginas[:2]}
+        elegidos.append(doc)
+    return elegidos
+
+
 @router.post('/preguntar')
 def preguntar_archivo(datos:Pregunta,usuario:Usuario,request:Solicitud):
     limitar(clave_limite(request,'ia-archivo:'+usuario['uid']),15)
     plan=generar(REGLAS+'Devuelve hasta 8 palabras o expresiones de búsqueda relacionadas con la pregunta. Incluye términos literales y sinónimos útiles; no respondas la pregunta.',datos.pregunta,PlanBusqueda)
-    terminos=[normal(t) for t in plan.terminos if len(normal(t))>=3]
-    candidatos=[]
-    for doc in _repo.listar('aprobado',True):
-        texto=normal(' '.join(doc.get('paginas',[]))+' '+json.dumps(doc.get('ficha',{}),ensure_ascii=False))
-        puntos=sum(1 for t in terminos if t in texto)
-        if puntos:candidatos.append((puntos,doc))
-    candidatos.sort(key=lambda par:par[0],reverse=True)
-    documentos=[]
-    for _,doc in candidatos[:4]:
-        # Seleccionar las páginas más relevantes manteniendo sus números originales.
-        paginas=list(enumerate(doc.get('paginas',[]),1))
-        paginas.sort(key=lambda p:sum(t in normal(p[1]) for t in terminos),reverse=True)
-        doc=dict(doc);doc['_paginas_elegidas']={i:t for i,t in paginas[:2]}
-        documentos.append(doc)
-    return responder(datos.pregunta,documentos)
+    return responder(datos.pregunta,elegir_documentos(datos.pregunta,plan.terminos))

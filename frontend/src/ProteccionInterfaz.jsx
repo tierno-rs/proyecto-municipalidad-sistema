@@ -8,7 +8,7 @@ export default class ProteccionInterfaz extends React.Component {
     if (!this.state.fallo) return this.props.children;
     return <section className="panel" role="alert">
       <h2>No se pudo mostrar este panel</h2>
-      <p>Los archivos recibidos siguen en el servidor. Puedes consultar el historial de cargas.</p>
+      <p>{this.props.mensaje || 'Ocurrió un error al mostrar esta sección. Tus datos no se han perdido: reintenta o actualiza la página. Si se repite, avisa al administrador.'}</p>
       <div className="acciones"><button type="button" onClick={() => this.setState({ fallo: false })}>Reintentar panel</button>
         <button type="button" onClick={() => window.location.reload()}>Actualizar página</button></div>
     </section>;

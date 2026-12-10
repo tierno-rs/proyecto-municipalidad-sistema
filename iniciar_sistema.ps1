@@ -21,7 +21,7 @@ function Puerto-Abierto([int]$puerto) {
 
 $logs = Join-Path $PSScriptRoot 'backend/data'
 if (-not (Puerto-Abierto 8001)) {
-    Start-Process -FilePath $python -ArgumentList '-m','uvicorn','app:app','--app-dir','backend','--host','127.0.0.1','--port','8001' -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs 'backend-salida.log') -RedirectStandardError (Join-Path $logs 'backend-error.log') | Out-Null
+    Start-Process -FilePath $python -ArgumentList '-m','uvicorn','app:app','--app-dir','backend','--host','127.0.0.1','--port','8001','--no-server-header' -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs 'backend-salida.log') -RedirectStandardError (Join-Path $logs 'backend-error.log') | Out-Null
 }
 if (-not (Puerto-Abierto 5174)) {
     Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','npm.cmd run dev -- --port 5174' -WorkingDirectory (Join-Path $PSScriptRoot 'frontend') -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs 'frontend-salida.log') -RedirectStandardError (Join-Path $logs 'frontend-error.log') | Out-Null

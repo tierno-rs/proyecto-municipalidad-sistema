@@ -14,12 +14,15 @@ from fastapi.responses import JSONResponse, Response, FileResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pypdf.errors import PdfReadError
 
-from lectura import TIPOS, completar_desde_archivo, leer_pdf, normalizar, sugerir, tesseract_ejecutable
-from repositorio_mysql import MySQL
+from lectura import TIPOS, buscar_faltantes, completar_desde_archivo, leer_pdf, normalizar, sugerir, tesseract_ejecutable, texto_ilegible
+from repositorio_mysql import MySQL, PDFNoEncontrado
 from mysql_db import conexion, mensaje_mysql
-from usuarios import identidad, router as usuarios_router
+from usuarios import identidad, ip_cliente, router as usuarios_router
 from gestion import router as gestion_router
-from integracion import auditar
+from integracion import auditar, DIRECCION_IP
+from catalogo import asegurar_tipo, tipo_canonico, tipos_activos
+from busqueda import consulta_booleana, indice_suficiente
+from pydantic import field_validator
 from cargas import router as cargas_router, iniciar_trabajador
 from respaldos import iniciar_respaldos_automaticos
 from nombres import nombre_desde_ficha, sugerencia_nombre, validar_nombre
@@ -50,6 +53,10 @@ async def comprobar_base(request, call_next):
 
 @app.on_event('startup')
 def arrancar_cola():
+    if os.getenv('MYSQL_USER', 'root') == 'root' and not os.getenv('MYSQL_PASSWORD'):
+        import logging
+        logging.getLogger('archivo').warning('El sistema se conecta a MySQL como root sin contraseña. '
+                                             'Crea un usuario propio con crear_usuario_mysql.sql.')
     if os.getenv('ARCHIVO_TRABAJADOR', '1') == '1':
         app.state.detener_cola = iniciar_trabajador(cargar)
         app.state.detener_respaldos = iniciar_respaldos_automaticos()
@@ -63,6 +70,18 @@ def detener_cola():
         app.state.detener_respaldos.set()
         app.state.detener_ia.set()
 MAX_PDF = 20 * 1024 * 1024
+ANIO_MINIMO = 1900
+
+
+def anio_maximo():
+    # Se admite el año siguiente para documentos con fecha programada; nada más allá.
+    return date.today().year + 1
+
+
+def validar_anio(valor):
+    if not ANIO_MINIMO <= valor <= anio_maximo():
+        raise ValueError(f'El año debe estar entre {ANIO_MINIMO} y {anio_maximo()}.')
+    return valor
 PERMISOS = {
     "consulta": {"leer"},
     "registro": {"leer", "cargar"},
@@ -80,14 +99,27 @@ class Ficha(BaseModel):
     fecha: date | None = None
     asunto: str = Field(min_length=1, max_length=500)
     remitente: str = Field(default="", max_length=500)
-    destinatario: str = Field(default="", max_length=500)
+    destinatario: str = Field(default="", max_length=2000)  # Cartas múltiples: varias personas separadas por «; ».
     presentado_por: str = Field(default="", max_length=500)
     movimiento: Literal["Recibido", "Emitido"]
     ubicacion_fisica: str = Field(default="", max_length=200)
     version: int | None = Field(default=None, ge=0, exclude=True)
     observacion: str = Field(default='', max_length=2000, exclude=True)
     confirmar_discrepancia: bool = Field(default=False, exclude=True)
+    confirmar_incompleta: bool = Field(default=False, exclude=True)
     nombre_documento: str | None = Field(default=None, max_length=240, exclude=True)
+
+    @field_validator('anio')
+    @classmethod
+    def anio_posible(cls, valor):
+        return validar_anio(valor)
+
+    @field_validator('fecha')
+    @classmethod
+    def fecha_posible(cls, valor):
+        if valor and (valor.year < ANIO_MINIMO or valor.year > anio_maximo()):
+            raise ValueError(f'La fecha debe estar entre {ANIO_MINIMO} y {anio_maximo()}.')
+        return valor
 
 
 def permiso(usuario, accion):
@@ -100,7 +132,12 @@ Movimiento = Literal["", "Recibido", "Emitido"]
 
 
 class NuevoAnio(BaseModel):
-    anio: int = Field(ge=1900, le=9999)
+    anio: int
+
+    @field_validator('anio')
+    @classmethod
+    def anio_posible(cls, valor):
+        return validar_anio(valor)
 
 
 @app.get('/api/anios')
@@ -112,32 +149,52 @@ def listar_anios(usuario: Usuario):
 
 @app.post('/api/anios', status_code=201)
 def crear_anio(datos: NuevoAnio, usuario: Usuario):
-    permiso(usuario, 'cargar')
+    # Crear carpetas de año es una decisión de organización: revisores y administradores.
+    permiso(usuario, 'aprobar')
     with conexion() as sql:
         sql.execute('INSERT INTO anios_archivo (anio) VALUES (%s) ON DUPLICATE KEY UPDATE anio=VALUES(anio)', (datos.anio,))
         auditar(sql, usuario['uid'], 'crear_anio', 'anios_archivo', datos.anio)
     return {'anio': datos.anio}
 
 
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+       "font-src 'self'; connect-src 'self'; frame-src 'self' blob:; object-src 'self' blob:; "
+       "base-uri 'none'; form-action 'self'; frame-ancestors 'self'")
+
+
+def origen_de(url):
+    partes = re.match(r'^(https?://[^/]+)', url or '')
+    return partes.group(1) if partes else None
+
+
 @app.middleware("http")
 async def proteger_respuestas(request, siguiente):
-    origen = request.headers.get('origin')
+    DIRECCION_IP.set(ip_cliente(request))
+    # Los navegadores envían Origin en POST/PUT/PATCH/DELETE; si falta se usa Referer.
+    # Una petición de escritura sin ninguno de los dos (script, curl) se rechaza.
+    origen = request.headers.get('origin') or origen_de(request.headers.get('referer'))
     predeterminados = ','.join(
         f'http://{host}:{puerto}'
         for host in ('127.0.0.1', 'localhost')
         for puerto in (5173, 5174, 8000, 8001)
     )
     permitidos = {valor.strip() for valor in os.getenv('ARCHIVO_ORIGENES', predeterminados).split(',') if valor.strip()}
-    if request.method not in ('GET', 'HEAD', 'OPTIONS') and origen and origen not in permitidos:
+    if request.method not in ('GET', 'HEAD', 'OPTIONS') and origen not in permitidos:
         return JSONResponse(status_code=403, content={'detail':
             'La dirección de esta página no está autorizada. Abre el sistema en '
             'http://127.0.0.1:5173 o configura ARCHIVO_ORIGENES en backend/.env.'},
             headers={'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'})
     respuesta = await siguiente(request)
-    respuesta.headers["Cache-Control"] = "private, no-store"
+    if request.url.path.startswith('/assets/') and respuesta.status_code == 200:
+        # Archivos compilados con huella en el nombre (index-B9fih961.js, íconos de 4 MB): no cambian
+        # nunca, así que el navegador los guarda y no los vuelve a descargar en cada visita.
+        respuesta.headers["Cache-Control"] = "private, max-age=31536000, immutable"
+    else:
+        respuesta.headers["Cache-Control"] = "private, no-store"
     respuesta.headers["X-Content-Type-Options"] = "nosniff"
     respuesta.headers['Referrer-Policy'] = 'same-origin'
     respuesta.headers['X-Frame-Options'] = 'SAMEORIGIN'
+    respuesta.headers['Content-Security-Policy'] = CSP
     if os.getenv('ARCHIVO_COOKIE_SECURE', '0') == '1':
         respuesta.headers['Strict-Transport-Security'] = 'max-age=31536000'
     return respuesta
@@ -204,8 +261,17 @@ def eliminar_pendiente(clave: str, usuario: Usuario):
 
 
 def ficha_publica(doc):
+    # Tolera registros importados por DBeaver o scripts a los que les falten campos.
+    if not isinstance(doc.get('ficha'), dict):
+        doc['ficha'] = {}
+    if not isinstance(doc.get('evidencia'), dict):
+        doc['evidencia'] = {}
+    doc.setdefault('avisos', [])
+    doc.setdefault('original', doc.get('nombre') or 'documento.pdf')
+    doc.setdefault('origen', doc['original'])
+    doc.setdefault('creado', '')
     resultado = {k: v for k, v in doc.items() if k != "paginas"}
-    if doc["estado"] == "pendiente":
+    if doc.get("estado") == "pendiente":
         resultado["ficha"], resultado["evidencia"] = completar_desde_archivo(
             doc["ficha"].copy(), doc["evidencia"].copy(), doc["original"], doc["origen"],
         )
@@ -216,15 +282,27 @@ def ficha_publica(doc):
             for campo in ('tipo', 'anio')
         )
     ficha = resultado.get('ficha', {})
-    resultado['campos_por_verificar'] = [campo for campo in ('tipo','numero','anio','siglas','fecha','asunto','movimiento','remitente','destinatario') if not ficha.get(campo) or (doc['estado']=='pendiente' and resultado.get('evidencia',{}).get(campo,{}).get('requiere_revision'))]
+    if ficha.get('tipo') and (canonico := tipo_canonico(ficha['tipo'])) and canonico != ficha['tipo']:
+        resultado['ficha'] = ficha = {**ficha, 'tipo': canonico}
+    resultado['campos_por_verificar'] = [campo for campo in ('tipo','numero','anio','siglas','fecha','asunto','movimiento','remitente','destinatario') if not ficha.get(campo) or (doc.get('estado')=='pendiente' and resultado.get('evidencia',{}).get(campo,{}).get('requiere_revision'))]
     resultado['discrepancia_fecha'] = bool(ficha.get('fecha') and str(ficha.get('anio')) != str(ficha['fecha'])[:4])
     resultado['sugerencia_nombre'] = sugerencia_nombre(resultado)
     return resultado
 
 
+def huella_codigo():
+    """Fecha de modificación más reciente de los .py del backend. Si cambia después de arrancar,
+    el servidor sigue ejecutando el código anterior hasta que se reinicie."""
+    return max((ruta.stat().st_mtime for ruta in Path(__file__).parent.glob('*.py')), default=0)
+
+
+HUELLA_AL_ARRANCAR = huella_codigo()
+
+
 @app.get("/api/sesion")
 def sesion(usuario: Usuario):
-    return {"rol": usuario["rol"], "permisos": sorted(PERMISOS[usuario["rol"]])}
+    return {"rol": usuario["rol"], "permisos": sorted(PERMISOS[usuario["rol"]]), "tipos": tipos_activos(),
+            "anio_maximo": anio_maximo(), "reinicio_pendiente": huella_codigo() > HUELLA_AL_ARRANCAR}
 
 
 @app.post("/api/documentos")
@@ -305,7 +383,17 @@ def listar(
     estado: Literal["aprobado", "pendiente"] = "aprobado", anio: int | None = None,
     tipo: str = "", movimiento: str = "",
     pagina: int | None = Query(None, ge=1), limite: int = Query(30, ge=1, le=100),
+    incompletas: bool = False,
 ):
+    if incompletas and estado == 'aprobado':
+        # Fichas aprobadas sin fecha o sin destinatario (si su tipo lo lleva), para completarlas a mano.
+        tipo = tipo_canonico(tipo) or tipo
+        items = sorted((ficha_publica(doc) for doc in repo.listar('aprobado', False, anio, tipo, movimiento)
+                        if datos_faltantes(doc['ficha'], doc)), key=lambda d: d.get('nombre') or d['original'])
+        for item in items:
+            item['faltantes'] = datos_faltantes(item['ficha'], item)
+        inicio = ((pagina or 1) - 1) * limite
+        return {'items': items[inicio:inicio + limite], 'total': len(items), 'pagina': pagina or 1}
     if pagina is not None and not q.strip() and not numero.strip():
         propietario = usuario['uid'] if estado == 'pendiente' and 'aprobar' not in PERMISOS[usuario['rol']] else None
         filas,total=repo.paginar(estado,pagina,limite,anio,tipo,movimiento,propietario)
@@ -321,10 +409,21 @@ def listar(
     codigos = [codigo for codigo in (codigo_explicito, codigo_texto) if codigo]
     resultados = []
     total_encontrados = 0
-    incluir_texto = bool(consulta and rol in ("", "mencion"))
-    for doc in repo.listar(estado, incluir_texto, anio, tipo, movimiento):
+    tipo = tipo_canonico(tipo) or tipo
+    # En aprobados la ficha guardada es la definitiva: MySQL filtra con el índice
+    # FULLTEXT y por número. Los pendientes son pocos y su ficha se completa al vuelo.
+    texto_sql = consulta_booleana(consulta) if estado == 'aprobado' and consulta else None
+    # Si el índice comprueba todas las palabras, no se lee el OCR de cada documento:
+    # Python solo calcula la prioridad con el nombre y la ficha.
+    texto_indexado = bool(texto_sql) and rol == '' and indice_suficiente(consulta)
+    incluir_texto = bool(consulta and rol in ("", "mencion")) and not texto_indexado
+    numeros_sql = sorted({c['numero'].lstrip('0').upper() or '0' for c in codigos}) if estado == 'aprobado' else []
+    if len(numeros_sql) > 1:
+        return {'items': [], 'total': 0, 'pagina': pagina} if pagina is not None else []
+    for doc in repo.listar(estado, incluir_texto, anio, tipo, movimiento, texto_sql, numeros_sql):
         if estado == "pendiente" and "aprobar" not in PERMISOS[usuario["rol"]] and doc["creado_por"] != usuario["uid"]:
             continue
+        sin_indice = doc.pop('_sin_indice', False)
         publico = ficha_publica(doc)
         ficha = publico["ficha"]
         if (anio and ficha.get("anio") != anio) or (tipo and ficha.get("tipo") != tipo) or (movimiento and ficha.get("movimiento") != movimiento):
@@ -344,10 +443,10 @@ def listar(
                 prioridad = 2
             elif coincide_busqueda(consulta, metadatos):
                 prioridad = 1
-            elif not coincide_busqueda(consulta, metadatos + " " + texto):
+            elif (sin_indice or not texto_indexado) and not coincide_busqueda(consulta, metadatos + " " + texto):
                 continue
         total_encontrados += 1
-        orden = (prioridad, ficha.get('fecha') or doc['creado'][:10], doc['creado'])
+        orden = (prioridad, str(ficha.get('fecha') or doc.get('creado') or '')[:10], str(doc.get('creado') or ''))
         if pagina is None:
             resultados.append((*orden, publico))
         else:
@@ -395,14 +494,18 @@ def preparar_pendiente(doc, releer=False):
     referencia,_=sugerir([Path(doc['original']).stem])
     numero_contradictorio=bool(referencia.get('numero') and str(referencia['numero']).lstrip('0') != str(doc['ficha'].get('numero','')).lstrip('0') and doc.get('motor_ocr_version') != 2)
     nuevas_pruebas = None
-    if releer or numero_contradictorio or numero_sospechoso or falta_titulo or (tesseract_ejecutable() and (not any(texto.strip() for texto in paginas) or any("Tesseract" in aviso for aviso in avisos))):
+    # Texto basura (escaneo al revés o de costado): se relee una vez para corregir el giro.
+    ilegible = bool(paginas) and not doc.get('giro_revisado') and texto_ilegible(paginas[0]) and bool(tesseract_ejecutable())
+    if ilegible:
+        doc['giro_revisado'] = True
+    if releer or ilegible or numero_contradictorio or numero_sospechoso or falta_titulo or (tesseract_ejecutable() and (not any(texto.strip() for texto in paginas) or any("Tesseract" in aviso for aviso in avisos))):
         try:
             _, nueva_evidencia, nuevas, avisos = leer_pdf(repo.pdf(doc["id"]))
             nuevas_pruebas = nueva_evidencia
             doc['motor_ocr_version'] = 2
         except (ValueError, PdfReadError, NotImplementedError) as error:
             raise HTTPException(422, "El PDF no se pudo volver a leer.") from error
-        paginas = [texto if len(texto.strip()) >= 25 or not anterior else anterior
+        paginas = [texto if (len(texto.strip()) >= 25 and not texto_ilegible(texto)) or not anterior or texto_ilegible(anterior) else anterior
                    for texto, anterior in zip_longest(nuevas, paginas, fillvalue="")]
         doc['titulo_analizado'] = True
         if nueva_evidencia.get('titulo_documento'):
@@ -411,7 +514,10 @@ def preparar_pendiente(doc, releer=False):
             doc['evidencia'].pop('titulo_documento', None)
     ficha, evidencia = sugerir(paginas)
     completar_desde_archivo(ficha, evidencia, doc["original"], doc["origen"], paginas, permitir_contexto=True)
-    if nuevas_pruebas and nuevas_pruebas.get('numero',{}).get('validacion'):
+    if evidencia.get('tipo', {}).get('desde_carpeta') and ficha.get('tipo'):
+        # El nombre de la carpeta cargada se registra como tipo documental del catálogo.
+        ficha['tipo'] = asegurar_tipo(ficha['tipo']) or ficha['tipo']
+    if nuevas_pruebas and nuevas_pruebas.get('numero',{}).get('validacion') and not evidencia.get('numero',{}).get('corregido_por_nombre'):
         evidencia['numero'].update({k:v for k,v in nuevas_pruebas['numero'].items() if k in ('validacion','lecturas','origen','requiere_revision')})
     doc.update(ficha={**doc["ficha"], **ficha}, evidencia={**doc["evidencia"], **evidencia}, paginas=paginas, avisos=avisos)
 
@@ -433,13 +539,50 @@ def clasificar_pendiente(clave: str, usuario: Usuario, movimiento_lote: Movimien
     return guardar_clasificacion(doc, actor=usuario['uid'])
 
 
+NOMBRES_CAMPO = {'tipo': 'el tipo documental', 'numero': 'el número', 'anio': 'el año', 'siglas': 'las siglas',
+                 'fecha': 'la fecha', 'asunto': 'el asunto', 'movimiento': 'el movimiento (emitido o recibido)'}
+
+
+def motivo_numero(doc):
+    """Explica con los dos números a la vista por qué no se archivó."""
+    del_archivo, _ = completar_desde_archivo({}, {}, doc["original"], doc["origen"])
+    leido, nombre = doc["ficha"].get("numero"), del_archivo.get("numero")
+    if leido and nombre and str(leido).lstrip("0") != str(nombre).lstrip("0"):
+        motivo = (f"El PDF dice N° {leido}, pero el archivo se llama N° {nombre}. "
+                  "Abre el PDF y confirma cuál es el número correcto.")
+        ficha = doc["ficha"]
+        if all(ficha.get(c) for c in ("tipo", "anio")):
+            try:
+                ya = repo.existe_nombre(nombre_desde_ficha(ficha))
+            except Exception:
+                ya = False
+            if ya:
+                motivo += f" El N° {leido} ya está archivado: puede ser una copia o un archivo mal nombrado."
+        return motivo
+    return "Las lecturas del número no coinciden entre sí. Abre el PDF y confirma el número."
+
+
+def motivo_validacion(error):
+    faltan, invalidos = [], []
+    for detalle in error.errors():
+        campo = str(detalle["loc"][0]) if detalle.get("loc") else ""
+        nombre = NOMBRES_CAMPO.get(campo, campo)
+        (faltan if detalle.get("type") in ("missing", "string_too_short") else invalidos).append(nombre)
+    partes = []
+    if faltan:
+        partes.append("Falta " + ", ".join(dict.fromkeys(faltan)) + " (no se pudo leer en el PDF)")
+    if invalidos:
+        partes.append("Revisa " + ", ".join(dict.fromkeys(invalidos)))
+    return ". ".join(partes) + "." if partes else "Revisa los datos de la ficha."
+
+
 def clasificar_automaticamente(doc, usuario, movimiento_lote):
     datos = doc["ficha"]
     if doc.get('evidencia', {}).get('asunto', {}).get('contextual'):
         doc['motivo_revision'] = 'El asunto es un extracto de VISTO. Verifica el contexto antes de aprobar.'
         return
     if doc.get('evidencia', {}).get('numero', {}).get('requiere_revision'):
-        doc['motivo_revision'] = 'El número del documento necesita comprobación: las lecturas o el nombre original no coinciden.'
+        doc['motivo_revision'] = motivo_numero(doc)
         return
     if es_fe_erratas(doc):
         vincular_fe_erratas(doc, usuario)
@@ -451,15 +594,24 @@ def clasificar_automaticamente(doc, usuario, movimiento_lote):
             partes = texto.upper().split('-', 1)
             return (partes[0].lstrip('0') or '0', partes[1] if len(partes) > 1 else '')
         return normalizar(texto)
-    if any(origen.get(campo) and equivalente(campo, datos.get(campo)) != equivalente(campo, origen[campo]) for campo in ("tipo", "anio", "numero")):
-        doc["motivo_revision"] = "El encabezado y el nombre del PDF contienen datos distintos."
+    # En los anexos del SIGA («ANEXO N° 05-1.pdf») el número del nombre es el del formato, no el del documento.
+    formulario = doc.get('evidencia', {}).get('numero', {}).get('formulario')
+    distintos = [campo for campo in ("tipo", "anio", "numero")
+                 if origen.get(campo) and not (campo == 'numero' and formulario)
+                 and equivalente(campo, datos.get(campo)) != equivalente(campo, origen[campo])]
+    if distintos:
+        if distintos == ["numero"]:
+            doc["motivo_revision"] = motivo_numero(doc)
+        else:
+            doc["motivo_revision"] = "El PDF y el nombre del archivo no coinciden en " + "; ".join(
+                f"{NOMBRES_CAMPO[c]} (PDF: {datos.get(c) or 'sin dato'}, archivo: {origen[c]})" for c in distintos) + ". Confirma el dato en el PDF."
         return
     if not datos.get("movimiento"):
         if movimiento_lote:
             datos["movimiento"] = movimiento_lote
         elif datos.get("tipo") == "Acuerdo" and any(re.sub(r"[^A-Z]", "", str(codigo or "").upper()) in ("MDTCM", "CMMDT") for codigo in (datos.get("siglas"), origen.get("siglas"))):
             datos["movimiento"] = "Recibido"
-    if datos.get("tipo") not in TIPOS[:-1]:
+    if not datos.get("tipo") or (tipo_canonico(datos["tipo"]) or "Otro") == "Otro":
         doc["motivo_revision"] = "Confirma el tipo documental."
         return
     if any('no se pudo' in aviso.lower() for aviso in doc.get('avisos', [])):
@@ -467,15 +619,21 @@ def clasificar_automaticamente(doc, usuario, movimiento_lote):
         return
     try:
         ficha = Ficha.model_validate(datos)
-    except ValidationError:
-        doc["motivo_revision"] = "Revisa el número, año, asunto y movimiento de la ficha."
+    except ValidationError as error:
+        doc["motivo_revision"] = motivo_validacion(error)
         return
     if ficha.fecha and ficha.fecha.year != ficha.anio:
-        doc["motivo_revision"] = "La fecha y el año del documento son distintos."
+        doc["motivo_revision"] = (f"La fecha del documento ({ficha.fecha:%d/%m/%Y}) es de otro año que su código ({ficha.anio}). "
+                                  "Comprueba en el PDF si la fecha tiene un error de escritura.")
+        return
+    if faltan := datos_faltantes(ficha):
+        doc["motivo_revision"] = (f"No se pudo leer {' ni '.join(faltan)} en el PDF. "
+                                  "Complétalo o confirma que el documento no lo indica.")
         return
     nombre = nombre_archivo(ficha)
-    if repo.existe_nombre(nombre):
-        doc["motivo_revision"] = "El código ya está registrado. Revisa si corresponde a una versión o anexo."
+    if repo.existe_nombre(nombre) or repo.existe_codigo(ficha.model_dump(), doc.get("id", "")):
+        doc["motivo_revision"] = (f"El código {ficha.tipo} N° {ficha.numero}-{ficha.anio} ya está archivado. "
+                                  "Revisa si este PDF es una copia, un anexo o tiene otro número.")
         return
     archivar(doc, ficha, usuario)
 
@@ -520,8 +678,6 @@ def aprobar(clave: str, ficha: Ficha, usuario: Usuario):
     doc = buscar_documento(clave)
     if doc["estado"] != "pendiente":
         raise HTTPException(409, "Esta ficha ya está aprobada.")
-    if ficha.tipo not in TIPOS:
-        raise HTTPException(422, "Selecciona un tipo documental válido.")
     comprobar_revision(doc, ficha)
     archivar(doc, ficha, usuario)
     if not repo.guardar_pendiente(doc, actor=usuario['uid'], motivo=ficha.observacion):
@@ -529,21 +685,74 @@ def aprobar(clave: str, ficha: Ficha, usuario: Usuario):
     return ficha_publica(doc)
 
 
+# Correspondencia y conformidades: siempre van dirigidas a alguien. Acuerdos, resoluciones y anexos no.
+TIPOS_CON_DESTINATARIO = {'carta', 'carta multiple', 'memorando', 'memorando multiple', 'oficio', 'informe',
+                          'conformidad de servicio', 'conformidad de compra'}
+
+
+def datos_faltantes(ficha, doc=None):
+    """Datos que todo documento de su tipo debería tener y que la ficha deja vacíos.
+    Con `doc`, no cuenta los que una persona ya confirmó que el documento no indica
+    (casilla «Revisé el PDF y el documento no indica…»): esa ficha no vuelve a pedirse."""
+    datos = ficha if isinstance(ficha, dict) else ficha.model_dump()
+    faltan = [] if datos.get('fecha') else ['la fecha']
+    if normalizar(datos.get('tipo') or '') in TIPOS_CON_DESTINATARIO and not str(datos.get('destinatario') or '').strip():
+        faltan.append('el destinatario')
+    confirmados = ((doc or {}).get('sin_dato_en_documento') or {}).get('campos') or []
+    return [campo for campo in faltan if campo not in confirmados]
+
+
 def comprobar_revision(doc, ficha, correccion=False):
     if ficha.version is None:
         raise HTTPException(422, 'La revisión requiere la versión actual de la ficha. Actualiza la página.')
     if ficha.version is not None and ficha.version != doc.get('version', 0):
         raise HTTPException(409, 'Otra persona modificó la ficha. Actualiza antes de guardar.')
-    if ficha.tipo not in TIPOS:
-        raise HTTPException(422, 'Selecciona un tipo documental válido.')
+    canonico = tipo_canonico(ficha.tipo)
+    if not canonico:
+        raise HTTPException(422, 'Selecciona un tipo documental del catálogo.')
+    ficha.tipo = canonico
     if correccion and len(ficha.observacion.strip()) < 10:
         raise HTTPException(422, 'Explica el motivo de la corrección (mínimo 10 caracteres).')
     if ficha.fecha and ficha.fecha.year != ficha.anio:
-        if not ficha.confirmar_discrepancia or len(ficha.observacion.strip()) < 15:
-            raise HTTPException(422, 'La fecha y el año difieren. Verifica el PDF y confirma la discrepancia con una justificación de al menos 15 caracteres.')
-        doc['discrepancia_justificada'] = {'fecha': str(ficha.fecha), 'anio': ficha.anio, 'motivo': ficha.observacion}
+        # Basta con confirmar la verificación; el motivo escrito es opcional.
+        if not ficha.confirmar_discrepancia:
+            raise HTTPException(422, 'La fecha y el año difieren. Verifica el PDF y marca la casilla de confirmación.')
+        doc['discrepancia_justificada'] = {'fecha': str(ficha.fecha), 'anio': ficha.anio,
+                                           'motivo': ficha.observacion.strip() or 'Confirmado tras verificar el PDF'}
     else:
         doc.pop('discrepancia_justificada', None)
+    if (faltan := datos_faltantes(ficha, doc)) and not ficha.confirmar_incompleta:
+        raise HTTPException(422, f'Falta {" y ".join(faltan)}. Búscalo en el PDF; si de verdad no aparece, '
+                                 'marca la casilla de confirmación.')
+    # Lo confirmado queda guardado en el documento: no vuelve a salir en «Fichas incompletas» ni a pedirse.
+    ausentes = datos_faltantes(ficha)
+    if not ausentes:
+        doc.pop('sin_dato_en_documento', None)
+    elif faltan:
+        doc['sin_dato_en_documento'] = {'campos': ausentes, 'fecha': ahora(),
+                                        'motivo': ficha.observacion.strip() or 'Confirmado tras revisar el PDF'}
+    else:
+        previo = doc.get('sin_dato_en_documento') or {}
+        doc['sin_dato_en_documento'] = {**previo, 'campos': [c for c in ausentes if c in (previo.get('campos') or [])]}
+
+
+@app.post('/api/documentos/{clave}/faltantes')
+def buscar_datos_faltantes(clave: str, usuario: Usuario, anio: int | None = Query(None, ge=1900, le=2100)):
+    """Ficha con la fecha o el destinatario vacíos (aprobada, o pendiente ya leída): vuelve a leer el PDF
+    y propone los valores encontrados. No guarda nada; la persona los revisa y guarda.
+    `anio`: el año de la ficha en pantalla, si la guardada (pendiente) aún no lo tiene."""
+    permiso(usuario, 'aprobar')
+    doc = buscar_documento(clave)
+    puede_ver(usuario, doc)
+    ficha = dict(doc.get('ficha') or {})
+    if anio and not ficha.get('anio'):
+        ficha['anio'] = anio
+    valores, evidencia = buscar_faltantes(
+        ficha, doc.get('paginas') or [], lambda: repo.pdf(clave),
+        buscar_destinatario=normalizar(ficha.get('tipo') or '') in TIPOS_CON_DESTINATARIO,
+        transcribir=ia.transcribir_linea_fecha if ia.habilitada() else None)
+    return {'valores': valores, 'evidencia': evidencia,
+            'siguen_faltando': datos_faltantes({**ficha, **valores}, doc)}
 
 
 @app.put('/api/documentos/{clave}/ficha')
@@ -582,6 +791,15 @@ def salud(usuario: Usuario):
         sql.execute('SELECT 1')
     return {'estado': 'disponible', 'base_datos': 'MySQL/MariaDB externo',
             'ocr_disponible': bool(tesseract_ejecutable())}
+
+
+@app.exception_handler(PDFNoEncontrado)
+async def pdf_faltante(request, error):
+    import logging
+    logging.getLogger('archivo').error('Falta el PDF %s solicitado en %s', error, request.url.path)
+    return JSONResponse(status_code=410, content={'detail':
+        'La ficha existe, pero su archivo PDF no se encuentra en el servidor. '
+        'Pide al administrador que lo recupere desde un respaldo o vuelve a cargar el PDF original.'})
 
 
 @app.exception_handler(MySQLError)
@@ -652,6 +870,34 @@ def ver_pdf(clave: str, usuario: Usuario):
         repo.pdf(clave), media_type="application/pdf",
         headers={"Content-Disposition": f"inline; filename*=UTF-8''{nombre}"},
     )
+
+
+@app.get("/api/documentos/{clave}/paginas/{numero}")
+def ver_pagina(clave: str, numero: int, usuario: Usuario):
+    """Imagen PNG de una página: visor para celulares que no muestran PDF en un iframe."""
+    doc = buscar_documento(clave)
+    puede_ver(usuario, doc)
+    contenido = repo.pdf(clave)
+    import io
+    import pypdfium2
+    from lectura import PDFIUM_LOCK
+    try:
+        with PDFIUM_LOCK:
+            pdf = pypdfium2.PdfDocument(contenido)
+            try:
+                total = len(pdf)
+                if not 1 <= numero <= total:
+                    raise HTTPException(404, 'La página no existe.')
+                pagina = pdf[numero - 1]
+                ancho = pagina.get_width() or 1
+                imagen = pagina.render(scale=min(2.0, 1400 / ancho)).to_pil()
+            finally:
+                pdf.close()
+    except pypdfium2.PdfiumError as error:
+        raise HTTPException(422, 'El PDF está dañado o protegido y no se puede mostrar como imagen.') from error
+    salida = io.BytesIO()
+    imagen.convert('RGB').save(salida, format='PNG', optimize=True)
+    return Response(salida.getvalue(), media_type='image/png', headers={'X-Total-Paginas': str(total)})
 
 
 @app.get("/api/documentos/{clave}/vinculados")

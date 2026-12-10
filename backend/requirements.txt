@@ -6,3 +6,6 @@ pypdfium2>=4.30,<6
 Pillow>=11,<13
 PyMySQL[rsa]>=1.1,<2
 python-dotenv>=1,<2
+cryptography>=42
+# Cliente HTTP que usa fastapi.testclient en las pruebas automáticas.
+httpx>=0.27,<1

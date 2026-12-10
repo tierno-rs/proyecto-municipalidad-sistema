@@ -12,6 +12,17 @@ test('recorrido municipal completo en base aislada',async({page})=>{
   await page.getByRole('button',{name:'Ingresar al archivo'}).click();
   await expect(page.getByRole('heading',{name:'Archivo de Gerencia',exact:true})).toBeVisible();
   await page.screenshot({path:'test-results/inicio-ux-desktop.png',fullPage:true});
+  // Cambiar la contraseña propia: con la actual equivocada se rechaza y no cambia nada.
+  await page.getByRole('button',{name:'Cambiar contraseña'}).click();
+  const dialogo=page.getByRole('dialog',{name:'Cambiar contraseña'});
+  await dialogo.getByLabel('Contraseña actual').fill('NoEsLaClave123');
+  await dialogo.getByLabel('Nueva contraseña',{exact:true}).fill('NuevaClaveE2E2027');
+  await dialogo.getByLabel('Repite la nueva contraseña').fill('NuevaClaveE2E2027');
+  await dialogo.getByRole('button',{name:'Cambiar contraseña'}).click();
+  await expect(dialogo.getByRole('alert')).toContainText('La contraseña actual no es correcta');
+  await page.screenshot({path:'test-results/cambiar-clave.png'});
+  await page.keyboard.press('Escape');
+  await expect(dialogo).toBeHidden();
   await page.setViewportSize({width:390,height:844});
   await expect.poll(()=>page.evaluate(()=>document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.screenshot({path:'test-results/inicio-ux-movil.png',fullPage:true});
@@ -21,7 +32,7 @@ test('recorrido municipal completo en base aislada',async({page})=>{
   const form=page.locator('form.formulario-clave');
   await form.getByLabel('Nombre completo').fill('Usuario de navegador');
   await form.getByLabel('Correo electrónico').fill('navegador@e2e.local');
-  await form.getByLabel('Contraseña inicial').fill('PruebaUsuario2026!');
+  await form.getByLabel('Contraseña inicial').fill('ArchivoSeguro-2026');
   await form.getByRole('button',{name:'Mostrar contraseña'}).click();
   await expect(form.locator('input[name="clave"]')).toHaveAttribute('type','text');
   await form.getByRole('button',{name:'Ocultar contraseña'}).click();
@@ -82,6 +93,20 @@ test('recorrido municipal completo en base aislada',async({page})=>{
   await page.locator('.busqueda-portada select[name="tipo"]').selectOption('Carta');
   await page.locator('.busqueda-portada').getByRole('button',{name:'Buscar',exact:true}).click();
   await expect(page.getByText('1 documento',{exact:true})).toBeVisible();
+  // Corregir una ficha aprobada: el motivo de la revisión se escribe solo con lo que cambió.
+  await page.locator('.registro-documento .documento-titulo').first().click();
+  await page.getByRole('button',{name:'Corregir ficha',exact:true}).click();
+  const correccion=page.locator('form').filter({hasText:'Corregir ficha aprobada'});
+  await correccion.getByLabel('Asunto',{exact:true}).fill('SOLICITUD DE MANTENIMIENTO DE IMPRESORAS ATENDIDA');
+  const motivo=correccion.getByLabel(/Motivo de la revisión/);
+  await expect(motivo).toHaveValue('Corrección verificada en el PDF. Asunto: «SOLICITUD DE MANTENIMIENTO DE IMPRESORAS VERIFICADA» → «SOLICITUD DE MANTENIMIENTO DE IMPRESORAS ATENDIDA».');
+  await page.screenshot({path:'test-results/motivo-automatico.png',fullPage:true});
+  await correccion.getByRole('button',{name:'Guardar corrección',exact:true}).click();
+  await expect(page.getByText(/Ficha corregida/)).toBeVisible();
+  await page.getByRole('button',{name:'Inicio',exact:true}).click();
+  await page.locator('.busqueda-portada input[name="q"]').fill('987');
+  await page.locator('.busqueda-portada').getByRole('button',{name:'Buscar',exact:true}).click();
+  await expect(page.getByText('1 documento',{exact:true})).toBeVisible();
   await page.locator('.panel-busqueda input[type="search"]').first().fill('');
   await page.locator('.panel-busqueda').getByRole('button',{name:'Buscar',exact:true}).click();
   await expect(page.getByText('Página 1 de 2',{exact:true})).toBeVisible();
@@ -113,6 +138,17 @@ test('recorrido municipal completo en base aislada',async({page})=>{
   await expect(page.getByText('Trámite concluido',{exact:true})).toBeVisible();
   await page.getByText(/Historial del trámite/).click();
   await expect(page.getByText('editar expediente',{exact:true})).toBeVisible();
+  // Ubicación física en bloque: primero la vista previa, luego la asignación.
+  const ubicacion=page.locator('.ubicacion-bloque');
+  await ubicacion.getByLabel('Año',{exact:true}).fill('2026');
+  await ubicacion.getByLabel('Tipo para ubicación').selectOption('Carta');
+  await ubicacion.getByLabel('Desde el N°').fill('987');
+  await ubicacion.getByLabel('Hasta el N°').fill('987');
+  await ubicacion.getByLabel('Ubicación física',{exact:true}).fill('Estante 2, Caja 5');
+  await ubicacion.getByRole('button',{name:'Ver cuántos cambian'}).click();
+  await expect(ubicacion.getByText(/1 documento recibirá la ubicación/)).toBeVisible();
+  await ubicacion.getByRole('button',{name:'Asignar a 1 documento'}).click();
+  await expect(ubicacion.getByText('Ubicación «Estante 2, Caja 5» asignada a 1 de 1 documento.')).toBeVisible();
   await page.evaluate(()=>window.scrollTo(0,0));
   await page.screenshot({path:'test-results/expedientes-desktop.png',fullPage:true});
   await page.setViewportSize({width:390,height:844});
@@ -132,9 +168,12 @@ for(const rol of ['consulta','registro','revisor']){
     await expect(page.getByRole('button',{name:'Administración',exact:true})).toHaveCount(0);
     expect((await page.request.get('/api/gestion/usuarios')).status()).toBe(403);
     expect((await page.request.get('/api/operaciones/papelera')).status()).toBe(403);
-    await page.getByRole('button',{name:/^Carga y revisión/}).click();
-    if(rol==='consulta')await expect(page.getByRole('button',{name:'Elegir PDF',exact:true})).toHaveCount(0);
-    else await expect(page.getByRole('button',{name:'Elegir PDF',exact:true})).toBeVisible();
+    // El rol consulta no puede cargar ni revisar: el menú no muestra «Carga y revisión».
+    if(rol==='consulta')await expect(page.getByRole('button',{name:/^Carga y revisión/})).toHaveCount(0);
+    else {
+      await page.getByRole('button',{name:/^Carga y revisión/}).click();
+      await expect(page.getByRole('button',{name:'Elegir PDF',exact:true})).toBeVisible();
+    }
     await page.getByRole('button',{name:/^Expedientes/}).click();
     if(rol==='consulta'){
       await expect(page.getByRole('button',{name:'Nuevo expediente',exact:true})).toHaveCount(0);
@@ -199,4 +238,40 @@ test('selección clara: no envía antes de confirmar y permite cancelar',async({
   await expect(seleccion).toHaveCount(0);
   expect(envios).toBe(0);
   await expect(page.getByRole('region',{name:'Asistente de carga y archivo'})).toHaveCount(0);
+});
+
+
+test('al completar una ficha incompleta se abre la siguiente de la cola',async({page})=>{
+  const errores=[];
+  page.on('pageerror',e=>errores.push(e.message));
+  const ficha=(n,extra={})=>({id:String(n).padStart(64,'a'),estado:'aprobado',original:`CARTA-${n}.pdf`,nombre:`CARTA N° 0${n}-2024-MDT-GM.pdf`,
+    carpeta:['2024','Carta','Emitidos'],paginas:[],evidencia:{},avisos:[],
+    ficha:{tipo:'Carta',numero:`0${n}`,anio:2024,siglas:'MDT-GM',movimiento:'Emitido',asunto:`ASUNTO DE PRUEBA ${n}`,fecha:'2024-07-08',remitente:'Gerencia Municipal',...extra},
+    faltantes:['destinatario']});
+  let cola=[ficha(1),ficha(2)];
+  await page.route('**/api/documentos?incompletas=true*',route=>route.fulfill({json:{items:cola,total:cola.length,pagina:1}}));
+  await page.route('**/api/documentos/*/faltantes',route=>route.fulfill({json:{valores:{},evidencia:{},siguen_faltando:['destinatario']}}));
+  await page.route('**/api/documentos/*/ficha',async route=>{
+    const id=route.request().url().split('/documentos/')[1].split('/')[0];
+    const datos=route.request().postDataJSON();
+    cola=cola.filter(d=>d.id!==id);
+    const doc=ficha(id===ficha(1).id?1:2,datos);
+    await route.fulfill({json:{...doc,ficha:{...doc.ficha,...datos}}});
+  });
+  await page.goto('/');
+  await page.getByLabel('Correo electrónico').fill('admin@e2e.local');
+  await page.locator('input[name="password"]').fill('PruebaE2E2026!');
+  await page.getByRole('button',{name:'Ingresar al archivo'}).click();
+  await page.locator('.fichas-incompletas').getByRole('button',{name:/CARTA N° 01/}).click();
+  const correccion=page.locator('form').filter({hasText:'Corregir ficha aprobada'});
+  await expect(correccion.getByLabel('Número',{exact:true})).toHaveValue('01');
+  await correccion.getByLabel('Destinatario',{exact:true}).fill('ING. PERSONA DE PRUEBA');
+  await correccion.getByRole('button',{name:'Guardar corrección',exact:true}).click();
+  await expect(page.getByText(/Ficha corregida: CARTA N° 01.*Continúa con la siguiente: queda 1 ficha incompleta/)).toBeVisible();
+  await expect(correccion.getByLabel('Número',{exact:true})).toHaveValue('02');
+  await page.screenshot({path:'test-results/siguiente-incompleta.png'});
+  await correccion.getByLabel('Destinatario',{exact:true}).fill('ING. OTRA PERSONA');
+  await correccion.getByRole('button',{name:'Guardar corrección',exact:true}).click();
+  await expect(page.getByText(/Ficha corregida: CARTA N° 02.*No quedan fichas incompletas/)).toBeVisible();
+  expect(errores).toEqual([]);
 });

@@ -213,8 +213,8 @@ CREATE TABLE IF NOT EXISTS auditoria (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 INSERT INTO tipos_documentales (nombre) VALUES
-('Carta'), ('Informe'), ('Memorando'), ('Acuerdo'), ('Resolucion'),
-('Oficio'), ('Solicitud'), ('Acta'), ('Otros')
+('Carta'), ('Memorando múltiple'), ('Memorando'), ('Informe'), ('Oficio'),
+('Resolución'), ('Acuerdo'), ('Contrato'), ('Otro')
 ON DUPLICATE KEY UPDATE nombre=VALUES(nombre);
 
 INSERT INTO areas (nombre, siglas) VALUES ('Gerencia Municipal', 'GM')
@@ -313,4 +313,12 @@ SELECT d.id,
  STR_TO_DATE(LEFT(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(d.datos,'$.aprobado')),'null'),19),'%Y-%m-%dT%H:%i:%s'),
  NULLIF(JSON_UNQUOTE(JSON_EXTRACT(d.datos,'$.creado_por')),'null')
 FROM documentos d LEFT JOIN documento_metricas m ON m.documento_id=d.id WHERE m.documento_id IS NULL;
+
+-- Búsqueda indexada: texto normalizado (ficha + OCR) con índice FULLTEXT.
+-- El backend completa las filas existentes al iniciar (texto_busqueda IS NULL).
+ALTER TABLE documentos ADD COLUMN IF NOT EXISTS texto_busqueda LONGTEXT NULL;
+CREATE FULLTEXT INDEX IF NOT EXISTS idx_documentos_texto ON documentos (texto_busqueda);
+
+-- Cuenta las veces que un PDF interrumpió al trabajador de carga, para no reintentarlo sin fin.
+ALTER TABLE carga_archivos ADD COLUMN IF NOT EXISTS interrupciones INT NOT NULL DEFAULT 0;
 

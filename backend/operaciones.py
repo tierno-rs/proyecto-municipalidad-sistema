@@ -124,7 +124,8 @@ def responsables(usuario: Usuario):
 @router.get('/expedientes')
 def expedientes(usuario: Usuario, q: str = Query('', max_length=200), pagina: int = Query(1, ge=1)):
     with conexion() as sql:
-        filtro = '%' + q + '%'
+        # % y _ se buscan como texto literal, no como comodines de LIKE.
+        filtro = '%' + q.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
         sql.execute('SELECT COUNT(*) total FROM expedientes WHERE codigo LIKE %s OR titulo LIKE %s', (filtro, filtro))
         total = sql.fetchone()['total']
         sql.execute('SELECT e.*,u.nombre responsable,(SELECT COUNT(*) FROM expediente_documentos d WHERE d.expediente_id=e.id) documentos '
@@ -242,7 +243,7 @@ def alertas(usuario: Usuario):
 
 
 @router.get('/reporte')
-def reporte(usuario: Usuario, formato: Literal['csv','pdf']='csv', clase: Literal['documentos','expedientes']='documentos',
+def reporte(usuario: Usuario, formato: Literal['csv','pdf','xlsx']='csv', clase: Literal['documentos','expedientes']='documentos',
             anio: int | None=Query(None,ge=1900,le=9999), tipo: str=Query('',max_length=80),
             movimiento: Literal['','Emitido','Recibido']='', desde: date | None=None,hasta: date | None=None,
             estado: Literal['','pendiente','en_atencion','concluido']='',responsable_id: str=Query('',max_length=32)):
@@ -256,13 +257,25 @@ def reporte(usuario: Usuario, formato: Literal['csv','pdf']='csv', clase: Litera
             condiciones=["d.estado='aprobado'"]
             for campo,valor in (('d.anio',anio),('d.tipo',tipo),('d.movimiento',movimiento)):
                 if valor:condiciones.append(campo+'=%s');valores.append(valor)
-            if desde:condiciones.append('DATE(DATE_SUB(m.creado,INTERVAL 5 HOUR))>=%s');valores.append(desde)
-            if hasta:condiciones.append('DATE(DATE_SUB(m.creado,INTERVAL 5 HOUR))<=%s');valores.append(hasta)
-            sql.execute("SELECT d.nombre,d.tipo,d.numero,d.anio,d.movimiento,JSON_UNQUOTE(JSON_EXTRACT(d.datos,'$.ficha.asunto')) asunto FROM documentos d LEFT JOIN documento_metricas m ON m.documento_id=d.id WHERE "+ ' AND '.join(condiciones)+' ORDER BY d.anio,d.nombre LIMIT 10001',valores)
+            # El periodo se filtra por la fecha del documento (la de la ficha), no por la fecha de registro.
+            fecha_doc="JSON_UNQUOTE(JSON_EXTRACT(d.datos,'$.ficha.fecha'))"
+            if desde:condiciones.append(fecha_doc+'>=%s');valores.append(desde.isoformat())
+            if hasta:condiciones.append(fecha_doc+'<=%s');valores.append(hasta.isoformat())
+            campo=lambda c:f"JSON_UNQUOTE(JSON_EXTRACT(d.datos,'$.ficha.{c}')) {c}"
+            sql.execute("SELECT d.nombre,d.tipo,d.numero,d.anio,d.movimiento,"+','.join(campo(c) for c in ('fecha','remitente','destinatario','ubicacion_fisica','asunto'))
+                        +",JSON_LENGTH(d.datos,'$.paginas') folios FROM documentos d WHERE "+' AND '.join(condiciones)
+                        +" ORDER BY d.anio,"+fecha_doc+",d.nombre LIMIT 10001",valores)
             filas=sql.fetchall()
-            encabezados=['Documento','Tipo','Número','Año','Movimiento','Asunto']
-            registros=[[f['nombre'],f['tipo'],f['numero'],f['anio'],f['movimiento'],f['asunto'] or ''] for f in filas]
-            para_pdf=registros
+            limpio=lambda v:'' if v in (None,'null') else v
+            encabezados=['Documento','Tipo','Número','Año','Fecha','Movimiento','Remitente','Destinatario','Asunto','Ubicación física','Folios']
+            registros=[[f['nombre'],f['tipo'],f['numero'],f['anio'],limpio(f['fecha']),f['movimiento'],limpio(f['remitente']),limpio(f['destinatario']),
+                        limpio(f['asunto']),limpio(f['ubicacion_fisica']),f['folios'] or ''] for f in filas]
+            para_pdf=[[f['nombre'],f['tipo'],f['numero'],f['anio'],f['movimiento'],limpio(f['asunto']),
+                       ' | '.join(p for p in (f"Fecha: {limpio(f['fecha']) or 'sin fecha'}",
+                                              limpio(f['remitente']) and 'De: '+limpio(f['remitente']),
+                                              limpio(f['destinatario']) and 'Para: '+limpio(f['destinatario'])) if p),
+                       ' | '.join(p for p in (f"Folios: {f['folios'] or '-'}",
+                                              limpio(f['ubicacion_fisica']) and 'Ubicación: '+limpio(f['ubicacion_fisica'])) if p)] for f in filas]
         else:
             for campo,valor in (('YEAR(e.creado)',anio),('e.estado',estado),('e.responsable_id',responsable_id)):
                 if valor:condiciones.append(campo+'=%s');valores.append(valor)
@@ -279,5 +292,87 @@ def reporte(usuario: Usuario, formato: Literal['csv','pdf']='csv', clase: Litera
         salida=io.StringIO();escritor=csv.writer(salida,delimiter=';');escritor.writerow(encabezados)
         escritor.writerows([["'"+str(v) if str(v).lstrip().startswith(('=','+','-','@')) else str(v if v is not None else '') for v in fila] for fila in registros])
         return Response(salida.getvalue().encode('utf-8-sig'),media_type='text/csv',headers={'Content-Disposition':f'attachment; filename="archivo-gerencia-{clase}.csv"'})
+    if formato=='xlsx':
+        from reporte_xlsx import libro_xlsx
+        return Response(libro_xlsx(encabezados,registros,'Expedientes' if clase=='expedientes' else 'Documentos'),
+                        media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                        headers={'Content-Disposition':f'attachment; filename="archivo-gerencia-{clase}.xlsx"'})
     from reporte_pdf import reporte_documentos
     return Response(reporte_documentos(para_pdf,anio,titulo='Reporte de expedientes' if clase=='expedientes' else 'Reporte documental'),media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="archivo-gerencia{"-expedientes" if clase=="expedientes" else ""}.pdf"'})
+
+
+class UbicacionBloque(BaseModel):
+    """«Cartas 001 a 120 de 2024 → Estante 2, Caja 5»: asigna la ubicación física a un grupo de fichas aprobadas."""
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    anio: int | None = Field(default=None, ge=1900, le=9999)
+    tipo: str = Field(default='', max_length=80)
+    movimiento: Literal['', 'Emitido', 'Recibido'] = ''
+    numero_desde: int | None = Field(default=None, ge=0, le=99999999)
+    numero_hasta: int | None = Field(default=None, ge=0, le=99999999)
+    ubicacion: str = Field(min_length=2, max_length=200)
+    solo_vacias: bool = True
+    aplicar: bool = False
+
+
+def _numero_entero(numero):
+    digitos = ''.join(c for c in str(numero or '').split('-')[0] if c.isdigit())
+    return int(digitos) if digitos else None
+
+
+@router.post('/ubicacion')
+def ubicacion_en_bloque(datos: UbicacionBloque, usuario: Usuario):
+    """Sin «aplicar» solo cuenta qué fichas cambiarían; con «aplicar» guarda cada una con su historial."""
+    if usuario['rol'] not in ('admin', 'revisor'):
+        raise HTTPException(403, 'Solo administradores y revisores pueden asignar ubicaciones.')
+    if not (datos.anio or datos.tipo):
+        raise HTTPException(422, 'Indica al menos el año o el tipo documental, para no cambiar todo el archivo.')
+    if datos.numero_desde is not None and datos.numero_hasta is not None and datos.numero_desde > datos.numero_hasta:
+        raise HTTPException(422, 'El número inicial no puede ser mayor que el final.')
+    from repositorio_mysql import MySQL
+    repo = MySQL()
+    condiciones, valores = ["estado='aprobado'"], []
+    for campo, valor in (('anio', datos.anio), ('tipo', datos.tipo), ('movimiento', datos.movimiento)):
+        if valor:
+            condiciones.append(campo + '=%s'); valores.append(valor)
+    with conexion() as sql:
+        sql.execute('SELECT id,nombre,numero FROM documentos WHERE ' + ' AND '.join(condiciones) + ' ORDER BY anio,nombre', valores)
+        filas = sql.fetchall()
+    elegidos = []
+    for fila in filas:
+        numero = _numero_entero(fila['numero'])
+        if datos.numero_desde is not None and (numero is None or numero < datos.numero_desde):
+            continue
+        if datos.numero_hasta is not None and (numero is None or numero > datos.numero_hasta):
+            continue
+        elegidos.append((numero if numero is not None else -1, fila))
+    elegidos.sort(key=lambda par: (par[0], par[1]['nombre'] or ''))
+    cambiar, con_ubicacion, iguales = [], 0, 0
+    for _, fila in elegidos:
+        doc = repo.get(fila['id'])
+        actual = str(doc['ficha'].get('ubicacion_fisica') or '').strip()
+        if actual == datos.ubicacion:
+            iguales += 1
+            continue
+        if actual:
+            con_ubicacion += 1
+            if datos.solo_vacias:
+                continue
+        cambiar.append(doc)
+    resumen = {'coinciden': len(elegidos), 'cambiaran': len(cambiar), 'ya_tenian_otra': con_ubicacion,
+               'ya_tenian_esta': iguales, 'ejemplos': [d.get('nombre') or d['original'] for d in cambiar[:3]]
+               + ([cambiar[-1].get('nombre') or cambiar[-1]['original']] if len(cambiar) > 3 else [])}
+    if not datos.aplicar:
+        return resumen
+    if len(cambiar) > 2000:
+        raise HTTPException(422, 'Son demasiados documentos para un solo cambio. Acota el año, tipo o números.')
+    guardados = 0
+    motivo = f'Ubicación física asignada en bloque: {datos.ubicacion}'
+    for doc in cambiar:
+        doc['ficha']['ubicacion_fisica'] = datos.ubicacion
+        guardados += bool(repo.guardar(doc, 'aprobado', usuario['uid'], motivo, 'correccion'))
+    with conexion() as sql:
+        auditar(sql, usuario['uid'], 'ubicacion_en_bloque', 'documentos', datos.anio or 'todos',
+                {**datos.model_dump(exclude={'aplicar'}), 'guardados': guardados})
+    return {**resumen, 'guardados': guardados,
+            'mensaje': f'Ubicación «{datos.ubicacion}» asignada a {guardados} de {len(cambiar)} {"documento" if len(cambiar) == 1 else "documentos"}.'
+                       + (' Algunas fichas cambiaron mientras tanto; vuelve a intentarlo.' if guardados < len(cambiar) else '')}

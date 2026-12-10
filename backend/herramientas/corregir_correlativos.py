@@ -1,4 +1,8 @@
 """Contrasta correlativos sospechosos con el PDF. Sin --aplicar no modifica fichas."""
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))  # módulos del backend
+
 import argparse
 import copy
 import json
@@ -21,7 +25,7 @@ def main():
         actor=sql.fetchone()
     if args.aplicar and not actor:raise RuntimeError('No hay administrador activo.')
     if args.aplicar:
-        respaldo=Path(__file__).parent/'data'/('antes-correlativos-'+datetime.now().strftime('%Y%m%d-%H%M%S')+'.json')
+        respaldo=Path(__file__).resolve().parent.parent/'data'/('antes-correlativos-'+datetime.now().strftime('%Y%m%d-%H%M%S')+'.json')
         respaldo.write_text(json.dumps(documentos,ensure_ascii=False,indent=2),encoding='utf-8')
         print('Respaldo:',respaldo.name,flush=True)
     resultados=[]
@@ -46,7 +50,7 @@ def main():
                 'Corrección de correlativo contrastada con el PDF y OCR verificado; se conserva aprobación y contenido original.')
         resultados.append(resultado)
         print(json.dumps(resultado,ensure_ascii=False),flush=True)
-    destino=Path(__file__).parent/'data'/'verificacion-correlativos.json'
+    destino=Path(__file__).resolve().parent.parent/'data'/'verificacion-correlativos.json'
     destino.write_text(json.dumps(resultados,ensure_ascii=False,indent=2),encoding='utf-8')
     print('Correcciones aplicadas:',sum(r['aplicado'] for r in resultados),flush=True)
 

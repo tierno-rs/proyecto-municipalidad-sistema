@@ -1,7 +1,11 @@
 """Proyecciones relacionales y trazabilidad, en la misma transacción de la ficha."""
 import json
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
+
+# La fija el middleware HTTP en cada petición; los procesos en segundo plano la dejan vacía.
+DIRECCION_IP: ContextVar[str | None] = ContextVar('direccion_ip', default=None)
 
 
 def serializar(valor):
@@ -9,9 +13,10 @@ def serializar(valor):
 
 
 def auditar(sql, uid, accion, entidad, identificador, detalle=None, documento=None):
-    sql.execute('INSERT INTO auditoria (usuario_id,documento_id,accion,entidad,entidad_id,detalle) '
-                'VALUES (%s,%s,%s,%s,%s,%s)',
-                (uid, documento, accion, entidad, str(identificador), serializar(detalle or {})))
+    direccion = (DIRECCION_IP.get() or '')[:45] or None
+    sql.execute('INSERT INTO auditoria (usuario_id,documento_id,accion,entidad,entidad_id,detalle,direccion_ip) '
+                'VALUES (%s,%s,%s,%s,%s,%s,%s)',
+                (uid, documento, accion, entidad, str(identificador), serializar(detalle or {}), direccion))
 
 
 def sincronizar(sql, doc, pdf_local, anterior=None, actor=None, accion=None, motivo=''):
@@ -67,11 +72,14 @@ def sincronizar(sql, doc, pdf_local, anterior=None, actor=None, accion=None, mot
                  pdf.stat().st_size if pdf.exists() else 0, len(doc.get('paginas', [])) or None))
     sql.execute('SELECT id FROM archivos_documento WHERE sha256=%s', (doc['id'],))
     archivo_id = sql.fetchone()['id']
-    if anterior is None or anterior.get('evidencia') != doc.get('evidencia') or anterior.get('paginas') != doc.get('paginas'):
+    texto_nuevo = anterior is None or anterior.get('paginas') != doc.get('paginas')
+    if texto_nuevo or anterior.get('evidencia') != doc.get('evidencia'):
+        # El texto OCR completo ya vive en documentos.datos. Aquí solo se copia cuando
+        # cambia la lectura; las correcciones de ficha registran únicamente la evidencia.
         sql.execute('INSERT INTO procesamientos_ocr (archivo_id,estado,motor,texto_extraido,datos_detectados,finalizado) '
                     'VALUES (%s,%s,%s,%s,%s,UTC_TIMESTAMP())',
                     (archivo_id, 'requiere_revision' if doc['estado'] == 'pendiente' else 'completado',
-                     'pypdf / Tesseract', '\n'.join(doc.get('paginas', [])),
+                     'pypdf / Tesseract', '\n'.join(doc.get('paginas', [])) if texto_nuevo else None,
                      serializar({'ficha': ficha, 'evidencia': doc.get('evidencia', {})})))
     if doc.get('documento_principal'):
         sql.execute("INSERT IGNORE INTO documentos_relacionados (documento_principal_id,documento_relacionado_id,tipo_relacion) VALUES (%s,%s,'fe_de_erratas')",

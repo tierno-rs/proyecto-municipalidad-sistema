@@ -20,6 +20,9 @@ from nombres import sugerencia_nombre
 router = APIRouter(prefix='/api/lotes')
 Usuario = Annotated[dict, Depends(identidad)]
 MAX_PDF = 20 * 1024 * 1024
+# Veces que un PDF puede quedar a medias (el servidor se cayó o reinició mientras lo leía)
+# antes de marcarlo como fallido. Evita que un archivo que tumba el proceso se reintente sin fin.
+MAX_INTERRUPCIONES = 3
 
 
 def carpeta_cola():
@@ -130,7 +133,7 @@ def detalle(lote: int, usuario: Usuario):
 def reintentar(lote: int, usuario: Usuario):
     with conexion() as sql:
         comprobar(sql, lote, usuario)
-        sql.execute("UPDATE carga_archivos SET estado='pendiente',error=NULL WHERE lote_id=%s AND estado='fallido' AND intentos<10", (lote,))
+        sql.execute("UPDATE carga_archivos SET estado='pendiente',error=NULL,interrupciones=0 WHERE lote_id=%s AND estado='fallido' AND intentos<10", (lote,))
         sql.execute("UPDATE lotes_carga SET estado='procesando',finalizado=NULL WHERE id=%s", (lote,))
         auditar(sql, usuario['uid'], 'reintentar_lote', 'lotes_carga', lote)
     return {'mensaje': 'Se volverán a procesar los archivos fallidos (máximo 10 intentos).'}
@@ -165,6 +168,17 @@ def procesar_uno(procesar):
                     for lote in sql.fetchall():
                         actualizar_contadores(sql, lote['id'])
                     return
+                if fila['estado'] == 'procesando':
+                    # Con el bloqueo tomado nadie más lo procesa: la lectura anterior se interrumpió.
+                    interrupciones = int(fila.get('interrupciones') or 0) + 1
+                    if interrupciones >= MAX_INTERRUPCIONES:
+                        sql.execute("UPDATE carga_archivos SET estado='fallido',interrupciones=%s,error=%s,actualizado=UTC_TIMESTAMP() WHERE id=%s",
+                                    (interrupciones, 'La lectura de este PDF se interrumpió varias veces y se detuvo para proteger el servidor. '
+                                     'Revisa el archivo; puedes reintentarlo desde el historial de cargas.', fila['id']))
+                        actualizar_contadores(sql, fila['lote_id'])
+                        logging.getLogger('archivo').error('PDF %s descartado tras %s interrupciones', fila['id'], interrupciones)
+                        return
+                    sql.execute('UPDATE carga_archivos SET interrupciones=%s WHERE id=%s', (interrupciones, fila['id']))
                 sql.execute("UPDATE carga_archivos SET estado='procesando',intentos=intentos+1,actualizado=UTC_TIMESTAMP() WHERE id=%s", (fila['id'],))
                 sql.execute('SELECT id,nombre,correo,rol,activo FROM usuarios WHERE id=%s', (fila['usuario_id'],))
                 cuenta = sql.fetchone()

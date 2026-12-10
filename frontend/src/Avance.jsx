@@ -1,3 +1,4 @@
+import { plural } from './texto';
 import React, { useEffect, useState } from 'react';
 
 const mesTexto = mes => new Date(mes + '-15T12:00:00Z').toLocaleDateString('es-PE', {month:'short',year:'numeric',timeZone:'America/Lima'});
@@ -20,7 +21,7 @@ export default function Avance({api,user}) {
     {error && <p className="error" role="alert">{error}</p>}{aviso && <p className="destino" role="status">{aviso}</p>}
     <div className="seguimiento-indicadores">
       <article><span>Revisados este mes</span><strong>{actual.aprobados}</strong><small>{diferencia===0 ? 'Mismo volumen que el mes anterior' : `${diferencia>0?'+':''}${diferencia} frente al mes anterior`} · mes en curso</small></article>
-      <article><span>Tiempo medio de revisión</span><strong>{datos.promedio_dias===null ? 'Sin datos' : datos.promedio_dias===0 ? '< 0,1' : datos.promedio_dias}<em>{datos.promedio_dias!==null && ' días'}</em></strong><small>{datos.muestra} documentos con fechas válidas · últimos 6 meses</small></article>
+      <article><span>Tiempo medio de revisión</span><strong>{datos.promedio_dias===null ? 'Sin datos' : datos.promedio_dias===0 ? '< 0,1' : datos.promedio_dias}<em>{datos.promedio_dias!==null && ' días'}</em></strong><small>{plural(datos.muestra, 'documento')} con fechas válidas · últimos 6 meses</small></article>
       <article className={datos.espera[2] ? 'indicador-atencion' : ''}><span>Pendientes de más de 30 días</span><strong>{datos.espera[2]}</strong><small>{datos.espera[2] ? 'Conviene priorizar su revisión' : 'Sin documentos en espera prolongada'}</small></article>
     </div>
     <section className="panel evolucion-panel"><div className="fila"><div><h2>Evolución del trabajo</h2><p className="suave">Actividad de los últimos seis meses, según la fecha de cada operación.</p></div><div className="grafico-leyenda"><span><i />Cargados</span><span><i />Aprobados</span></div></div>
@@ -32,7 +33,7 @@ export default function Avance({api,user}) {
     <div className="seguimiento-detalle">
       <section className="panel"><h2>Tiempo en espera</h2><p className="suave">Antigüedad de los documentos que aún necesitan revisión.</p>
         {['Menos de 7 días','De 7 a 30 días','Más de 30 días'].map((texto,i)=><div className={'espera-fila espera-'+i} key={texto}><div><span>{texto}</span><strong>{datos.espera[i]}</strong></div><progress aria-label={texto} value={datos.espera[i]} max={Math.max(1,totalEspera)} /></div>)}
-        <p className="seguimiento-nota">{datos.sin_fecha ? `${datos.sin_fecha} documentos no tienen una fecha de carga válida y no se incluyen en los intervalos.` : 'Calculado desde la fecha de carga, no desde la fecha impresa del documento.'}</p>
+        <p className="seguimiento-nota">{datos.sin_fecha ? (datos.sin_fecha === 1 ? '1 documento no tiene una fecha de carga válida y no se incluye' : `${datos.sin_fecha} documentos no tienen una fecha de carga válida y no se incluyen`) + ' en los intervalos.' : 'Calculado desde la fecha de carga, no desde la fecha impresa del documento.'}</p>
       </section>
       <section className="panel"><div className="fila"><h2>Metas mensuales</h2>{user.rol==='admin' && <button onClick={()=>setEditar(!editar)}>{editar?'Cerrar':'Definir meta'}</button>}</div><p className="suave">Objetivos de documentos revisados y aprobados por mes.</p>
         {editar && <form className="meta-formulario" onSubmit={async e=>{e.preventDefault(); const f=new FormData(e.currentTarget);setOcupado(true);setError('');try{await api('/avance/meta',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({mes:f.get('mes'),objetivo:Number(f.get('objetivo'))})});setEditar(false);setAviso('Meta mensual guardada.');await cargar();}catch(err){setError(err.message);}finally{setOcupado(false);}}}><label>Mes<input type="month" name="mes" defaultValue={datos.mes_actual} required /></label><label>Objetivo<input name="objetivo" type="number" min="1" max="1000000" placeholder="Ej. 100" required /></label><button className="primario" disabled={ocupado}>{ocupado?'Guardando…':'Guardar meta'}</button></form>}

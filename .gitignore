@@ -6,6 +6,7 @@ __pycache__/
 *.pyc
 .env
 .env.local
+.env.antes-*
 backend/data/
 .firebase/
 firebase-debug.log

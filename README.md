@@ -14,7 +14,7 @@ En una terminal PowerShell desde la carpeta principal:
 
 ```powershell
 backend/.venv/Scripts/python.exe -m pip install -r backend/requirements.txt
-backend/.venv/Scripts/python.exe -m uvicorn app:app --app-dir backend --host 127.0.0.1 --port 8001
+backend/.venv/Scripts/python.exe -m uvicorn app:app --app-dir backend --host 127.0.0.1 --port 8001 --no-server-header
 ```
 
 En una segunda terminal:
@@ -65,7 +65,27 @@ Para reconocer páginas escaneadas instala Tesseract con el idioma español y re
 
 ## Publicación y respaldo
 
-Al publicar con HTTPS configura ARCHIVO_COOKIE_SECURE=1 y ARCHIVO_ORIGENES con la dirección real de la aplicación. Las credenciales MySQL solo se guardan en el backend. Realiza respaldo de la base sgd_tamburco y de backend/data/pdf conjuntamente para recuperar tanto las fichas como los documentos.
+Al publicar con HTTPS configura ARCHIVO_COOKIE_SECURE=1 y ARCHIVO_ORIGENES con la dirección real de la aplicación. Si va detrás de un proxy inverso, usa ARCHIVO_PROXY=1.
+
+No uses root. Con el backend detenido y MySQL encendido, este comando crea el usuario `archivo_app` con una contraseña larga al azar, comprueba que conecta y la guarda en backend/.env (deja una copia `.env.antes-…`):
+
+```powershell
+backend/.venv/Scripts/python.exe backend/proteger_instalacion.py usuario-mysql
+```
+
+Para llevar los respaldos a otro disco y cifrarlos (la clave se muestra una sola vez: anótala y guárdala fuera de la PC):
+
+```powershell
+backend/.venv/Scripts/python.exe backend/proteger_instalacion.py respaldos --destino E:/respaldos-gerencia --clave
+```
+
+Para comprobar que un respaldo se puede recuperar sin tocar la base activa:
+
+```powershell
+backend/.venv/Scripts/python.exe backend/respaldos.py restaurar backend/data/respaldos/<archivo>.zip --base-nueva archivo_test_restauracion --datos-nuevos C:/temp/restauracion
+```
+
+Respaldos: ARCHIVO_RESPALDOS debe apuntar a otro disco (el sistema avisa si está en el mismo), ARCHIVO_RESPALDOS_CONSERVAR fija cuántos se guardan (14 por defecto) y ARCHIVO_RESPALDO_CLAVE los cifra con AES-256. Guarda esa clave aparte: sin ella no se pueden restaurar. Las credenciales MySQL solo se guardan en el backend. Realiza respaldo de la base sgd_tamburco y de backend/data/pdf conjuntamente para recuperar tanto las fichas como los documentos.
 
 ## Verificación
 

@@ -3,13 +3,21 @@ import Avance from './Avance';
 import Expedientes from './Operaciones';
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import '@fontsource/instrument-sans/400.css';
+import '@fontsource/instrument-sans/500.css';
+import '@fontsource/instrument-sans/600.css';
+import '@fontsource/instrument-sans/700.css';
+import 'material-symbols/outlined.css';
 import './styles.css';
+import { plural } from './texto';
 import './ux.css';
+import './diseno.css';
 import { Gestion, Historial, CargasServidor } from './Gestion';
 import NombreDocumento from './NombreDocumento';
 import { PanelIA, AsistenteArchivo } from './Inteligencia';
 
-const tipos = ['Carta', 'Memorando múltiple', 'Memorando', 'Informe', 'Oficio', 'Resolución', 'Acuerdo', 'Contrato', 'Otro'];
+// Respaldo mientras carga la sesión; la lista oficial llega del servidor (tabla tipos_documentales).
+const tiposPredeterminados = ['Carta', 'Memorando múltiple', 'Memorando', 'Informe', 'Oficio', 'Resolución', 'Acuerdo', 'Contrato', 'Otro'];
 const seccionesDocumentales = [
   ['Correspondencia', [['Carta', 'Cartas'], ['Oficio', 'Oficios'], ['Memorando', 'Memorandos'], ['Memorando múltiple', 'Memorandos múltiples']]],
   ['Decisiones y resoluciones', [['Acuerdo', 'Acuerdos'], ['Resolución', 'Resoluciones']]],
@@ -25,18 +33,42 @@ const pantallas = [
   ['asistente', 'Consultar con IA', 'auto_awesome'],
 ];
 const campos = [
-  ['tipo', 'Tipo documental', tipos], ['numero', 'Número'], ['anio', 'Año'],
+  ['tipo', 'Tipo documental', 'tipos'], ['numero', 'Número'], ['anio', 'Año'],
   ['siglas', 'Siglas'], ['fecha', 'Fecha'], ['movimiento', 'Movimiento', movimientos],
   ['remitente', 'Remitente'], ['destinatario', 'Destinatario'],
   ['presentado_por', 'Presentado por'], ['ubicacion_fisica', 'Ubicación física'],
   ['asunto', 'Asunto'],
 ];
 const requeridos = ['tipo', 'numero', 'anio', 'asunto', 'movimiento'];
+const TIPOS_CON_DESTINATARIO = ['carta', 'carta multiple', 'memorando', 'memorando multiple', 'oficio', 'informe',
+  'conformidad de servicio', 'conformidad de compra'];
+const sinTildes = texto => String(texto || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
 const filtrosIniciales = { q: '', numero: '', rol: '', anio: '', tipo: '', movimiento: '' };
 const nombre = doc => doc.nombre || doc.original;
 const ruta = niveles => ['Archivo de Gerencia', ...niveles].join(' / ');
 
 function permitirSalida() { return window.dispatchEvent(new Event('archivo-salir', { cancelable: true })); }
+
+const nombresCampo = {
+  tipo: 'Tipo documental', numero: 'Número', anio: 'Año', siglas: 'Siglas', fecha: 'Fecha', asunto: 'Asunto',
+  movimiento: 'Movimiento', remitente: 'Remitente', destinatario: 'Destinatario', presentado_por: 'Presentado por',
+  ubicacion_fisica: 'Ubicación física', correo: 'Correo', clave: 'Contraseña', nombre: 'Nombre', observacion: 'Motivo',
+};
+const mensajesEstado = {
+  413: 'El archivo es demasiado grande.', 429: 'Demasiados intentos. Espera unos minutos.',
+  502: 'No hay conexión con el servidor. Verifica que el backend esté encendido.',
+  503: 'El servidor no está disponible en este momento. Inténtalo en unos segundos.',
+};
+function mensajeValidacion(item) {
+  const campo = nombresCampo[item.loc?.at(-1)];
+  let texto = String(item.msg || '').replace(/^Value error, /, '');
+  if (item.type === 'string_pattern_mismatch') texto = 'tiene un formato no válido';
+  else if (item.type === 'missing') texto = 'es obligatorio';
+  else if (item.type?.startsWith('string_too_short')) texto = 'es demasiado corto';
+  else if (item.type?.startsWith('string_too_long')) texto = 'es demasiado largo';
+  else if (item.type === 'date_from_datetime_parsing' || item.type === 'date_parsing') texto = 'no es una fecha válida';
+  return campo ? campo + ': ' + texto : texto;
+}
 
 async function api(path, options = {}) {
   const headers = new Headers(options.headers);
@@ -45,12 +77,13 @@ async function api(path, options = {}) {
     if (response.status === 401 && !path.startsWith('/auth/')) window.dispatchEvent(new Event('sesion-vencida'));
     const data = await response.json().catch(() => ({}));
     const error = new Error(typeof data.detail === 'string' ? data.detail :
-      data.detail?.map(item => item.loc.at(-1) + ': ' + item.msg).join(' · ') ||
-      'No se pudo completar la operación (' + response.status + ').');
+      Array.isArray(data.detail) ? data.detail.map(mensajeValidacion).join(' · ') :
+      mensajesEstado[response.status] || 'No se pudo completar la operación (' + response.status + ').');
     error.status = response.status;
     throw error;
   }
-  return response.headers.get('content-type')?.startsWith('application/pdf') ? response.blob() : response.json();
+  const tipo = response.headers.get('content-type') || '';
+  return tipo.startsWith('application/pdf') || tipo.startsWith('image/') ? response.blob() : response.json();
 }
 
 function Login({ alIngresar }) {
@@ -119,9 +152,42 @@ function Login({ alIngresar }) {
   </section>;
 }
 
+const sinVisorPDF = () => navigator.pdfViewerEnabled === false ||
+  /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) || window.matchMedia('(max-width: 700px)').matches;
+
+function VisorImagenes({ doc, pagina, descargar }) {
+  const [actual, setActual] = useState(pagina || 1);
+  const [imagen, setImagen] = useState({ url: '', total: 0, error: '' });
+  useEffect(() => { if (pagina) setActual(pagina); }, [pagina]);
+  useEffect(() => {
+    let activa = true;
+    let objeto;
+    setImagen(prev => ({ ...prev, url: '', error: '' }));
+    fetch('/api/documentos/' + doc.id + '/paginas/' + actual, { credentials: 'same-origin' }).then(async r => {
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || 'No se pudo mostrar la página.');
+      const total = Number(r.headers.get('X-Total-Paginas')) || 0;
+      objeto = URL.createObjectURL(await r.blob());
+      if (activa) setImagen({ url: objeto, total, error: '' });
+    }).catch(err => { if (activa) setImagen(prev => ({ ...prev, error: err.message })); });
+    return () => { activa = false; if (objeto) URL.revokeObjectURL(objeto); };
+  }, [doc.id, actual]);
+  return <div className="visor visor-imagenes">
+    <div className="fila visor-barra">{descargar}
+      <div className="acciones" role="group" aria-label="Páginas del PDF">
+        <button type="button" disabled={actual <= 1} onClick={() => setActual(n => n - 1)}>Anterior</button>
+        <small aria-live="polite">Página {actual}{imagen.total ? ' de ' + imagen.total : ''}</small>
+        <button type="button" disabled={Boolean(imagen.total) && actual >= imagen.total} onClick={() => setActual(n => n + 1)}>Siguiente</button>
+      </div>
+    </div>
+    {imagen.error ? <p className="error" role="alert">{imagen.error}</p> : imagen.url ?
+      <img src={imagen.url} alt={'Página ' + actual + ' de ' + nombre(doc)} /> : <p role="status">Cargando página…</p>}
+  </div>;
+}
+
 function Visor({ doc, pagina }) {
   const [url, setUrl] = useState('');
   const [error, setError] = useState('');
+  const [imagenes] = useState(sinVisorPDF);
   useEffect(() => {
     let activa = true;
     let objeto;
@@ -138,6 +204,7 @@ function Visor({ doc, pagina }) {
   }, [doc.id]);
   if (error) return <p className="error" role="alert">{error}</p>;
   if (!url) return <p role="status">Abriendo PDF…</p>;
+  if (imagenes) return <VisorImagenes doc={doc} pagina={pagina} descargar={<a href={url} download={nombre(doc)}>Descargar PDF</a>} />;
   return <div className="visor"><a href={url} download={nombre(doc)}>Descargar {nombre(doc)}</a>
     <iframe src={pagina ? url + '#page=' + pagina : url} title={nombre(doc)} /></div>;
 }
@@ -184,6 +251,63 @@ function DocumentoModal({ doc, cerrar, abrir, editar, renombrar, alRenombrar }) 
   </dialog>;
 }
 
+function CambiarClave({ cerrar }) {
+  const [datos, setDatos] = useState({ actual: '', nueva: '', repetir: '' });
+  const [estado, setEstado] = useState({ ocupado: false, error: '', listo: '' });
+  const primerCampo = useRef(null);
+  useEffect(() => {
+    primerCampo.current?.focus();
+    const escape = e => { if (e.key === 'Escape') cerrar(); };
+    window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, []);
+  async function enviar(event) {
+    event.preventDefault();
+    if (datos.nueva !== datos.repetir) { setEstado({ ocupado: false, error: 'Las dos contraseñas nuevas no coinciden.', listo: '' }); return; }
+    setEstado({ ocupado: true, error: '', listo: '' });
+    try {
+      const r = await api('/auth/clave', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ actual: datos.actual, nueva: datos.nueva }) });
+      setEstado({ ocupado: false, error: '', listo: r.mensaje });
+      setDatos({ actual: '', nueva: '', repetir: '' });
+    } catch (err) { setEstado({ ocupado: false, error: err.message, listo: '' }); }
+  }
+  const campo = (clave, etiqueta, extra = {}) => <label>{etiqueta}<input type="password" required value={datos[clave]}
+    onChange={e => setDatos({ ...datos, [clave]: e.target.value })} {...extra} /></label>;
+  return <div className="fondo-modal" onMouseDown={e => { if (e.target === e.currentTarget) cerrar(); }}>
+    <form className="panel modal-clave" role="dialog" aria-modal="true" aria-labelledby="titulo-clave" onSubmit={enviar}>
+      <div className="fila"><h2 id="titulo-clave"><Icono nombre="key" />Cambiar contraseña</h2><button type="button" onClick={cerrar} aria-label="Cerrar">✕</button></div>
+      <p className="suave">Usa al menos 10 caracteres, con letras y números, y que no contenga tu nombre ni tu correo.</p>
+      {campo('actual', 'Contraseña actual', { autoComplete: 'current-password', ref: primerCampo })}
+      {campo('nueva', 'Nueva contraseña', { autoComplete: 'new-password', minLength: 10 })}
+      {campo('repetir', 'Repite la nueva contraseña', { autoComplete: 'new-password', minLength: 10 })}
+      {estado.error && <p className="error" role="alert">{estado.error}</p>}
+      {estado.listo && <p className="destino" role="status">{estado.listo}</p>}
+      <div className="acciones"><button type="button" onClick={cerrar}>{estado.listo ? 'Cerrar' : 'Cancelar'}</button>
+        <button className="primario" disabled={estado.ocupado}>{estado.ocupado ? 'Guardando…' : 'Cambiar contraseña'}</button></div>
+    </form>
+  </div>;
+}
+
+// Fichas ya archivadas a las que les falta la fecha o el destinatario (el OCR no pudo leerlos).
+function FichasIncompletas({ corregir, recarga }) {
+  const [datos, setDatos] = useState(null);
+  const [todas, setTodas] = useState(false);
+  useEffect(() => { api('/documentos?incompletas=true&pagina=1&limite=100').then(setDatos).catch(() => setDatos(null)); }, [recarga]);
+  // Un servidor sin este filtro (backend aún no reiniciado) devuelve documentos sin «faltantes»: no se muestra nada.
+  const items = Array.isArray(datos?.items) ? datos.items.filter(doc => Array.isArray(doc.faltantes) && doc.faltantes.length) : [];
+  if (!items.length || items.length !== datos.items.length) return null;
+  return <div className="fichas-incompletas">
+    <div className="encabezado-seccion"><h2 id="incompletas-inicio">Fichas incompletas <span className="menu-contador">{datos.total}</span></h2></div>
+    <p className="suave">Archivadas sin fecha o sin destinatario. Ábrelas, busca el dato en el PDF y completa la ficha.</p>
+    <ul className="cola-inicio">{items.slice(0, todas ? 100 : 5).map(doc => <li key={doc.id}>
+      <button type="button" onClick={() => corregir(doc)}>
+        <Icono nombre="edit_note" /><span>{doc.nombre || doc.original}<small>Falta {doc.faltantes.join(' y ')}</small></span><span className="accion-revisar">Completar →</span>
+      </button>
+    </li>)}</ul>
+    {items.length > 5 && <button type="button" className="enlace" onClick={() => setTodas(!todas)}>{todas ? 'Ver menos' : `Ver las ${items.length}`}</button>}
+  </div>;
+}
+
 function Registros({ docs, abrir, carpeta, destacado, vacio = 'No hay documentos para mostrar.' }) {
   const [vista, setVista] = useState('lista');
   if (!docs.length) return <p className="vacio">{vacio}</p>;
@@ -197,7 +321,7 @@ function Registros({ docs, abrir, carpeta, destacado, vacio = 'No hay documentos
           </button>)}
       </div>
     </div>}
-    <div className="registros">{docs.map(doc => <article className={'panel fila registro-documento' + (doc.id === destacado ? ' registro-destacado' : '')} key={doc.id}
+    <div className="registros">{docs.map(doc => ({ ...doc, ficha: doc.ficha || {} })).map(doc => <article className={'panel fila registro-documento' + (doc.id === destacado ? ' registro-destacado' : '')} key={doc.id}
     aria-label={doc.id === destacado ? 'Documento seleccionado: ' + nombre(doc) : undefined}
     ref={doc.id === destacado ? elemento => elemento?.scrollIntoView({ block: 'nearest' }) : undefined}>
     <div className="documento-contenido">
@@ -208,7 +332,7 @@ function Registros({ docs, abrir, carpeta, destacado, vacio = 'No hay documentos
       </div>
       <p className="documento-asunto">{doc.ficha.asunto}</p>
       <small>{[doc.ficha.fecha, doc.ficha.presentado_por && 'Presentado por ' + doc.ficha.presentado_por,
-        doc.ficha.remitente && 'De ' + doc.ficha.remitente, doc.ficha.destinatario && 'Para ' + doc.ficha.destinatario].filter(Boolean).join(' · ')}</small>
+        doc.ficha.remitente && 'De ' + doc.ficha.remitente, doc.ficha.destinatario && 'Para ' + (doc.ficha.destinatario.includes('; ') ? doc.ficha.destinatario.split('; ')[0] + ` y ${doc.ficha.destinatario.split('; ').length - 1} más` : doc.ficha.destinatario)].filter(Boolean).join(' · ')}</small>
       {carpeta && doc.carpeta && <p className="ruta-registro"><Icono nombre="folder_open" />{ruta(doc.carpeta)}</p>}
       {doc.ficha.ubicacion_fisica && <p className="ruta-registro"><Icono nombre="inventory_2" />Ubicación física · {doc.ficha.ubicacion_fisica}</p>}
     </div>
@@ -235,7 +359,7 @@ function ResultadosBusqueda({ docs, abrir, carpeta, servidor, alPagina, ocupado 
   return <section className="resultados-busqueda" aria-label="Resultados de búsqueda">
     <p ref={resumen} tabIndex={-1} role="status">
       {total > 1 ? `Mostrando ${inicio + 1}–${fin} de ${total} documentos` :
-        total === 1 ? '1 documento' : '0 documentos'}
+        plural(total, 'documento')}
     </p>
     <Registros docs={servidor ? docs : docs.slice(inicio, fin)} abrir={abrir} carpeta={carpeta}
       vacio="No se encontraron documentos. Cambia la consulta o limpia los filtros." />
@@ -249,13 +373,16 @@ function ResultadosBusqueda({ docs, abrir, carpeta, servidor, alPagina, ocupado 
   </section>;
 }
 
-function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar }) {
+function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar, tipos = tiposPredeterminados, anioMaximo }) {
   const [ficha, setFicha] = useState({ siglas: '', fecha: '', remitente: '', destinatario: '', presentado_por: '', ubicacion_fisica: '', ...doc.ficha, ...doc._ia_aplicar });
   const [campo, setCampo] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [observacion, setObservacion] = useState('');
+  const [motivoManual, setMotivoManual] = useState(false);
   const [confirmar, setConfirmar] = useState(false);
+  const [confirmarIncompleta, setConfirmarIncompleta] = useState(false);
+  const [busquedaFaltantes, setBusquedaFaltantes] = useState({ estado: 'inactiva' });
   const [nombreManual, setNombreManual] = useState(doc._ia_nombre || doc.nombre_personalizado || '');
   const [paginaIA,setPaginaIA]=useState(null);
   const formularioFicha=useRef(null);
@@ -280,6 +407,34 @@ function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar }
     return () => { window.removeEventListener('beforeunload', salir); window.removeEventListener('archivo-salir', salir); };
   }, [hayCambios]);
   useEffect(() => { api('/gestion/catalogos').then(setCatalogos).catch(() => {}); }, []);
+  // Fecha o destinatario vacíos (ficha aprobada, o pendiente ya leída): se buscan en el PDF con lecturas
+  // más costosas (sello encima, IA visual local) y se proponen. No se guarda nada sin que la persona lo revise.
+  const listaParaBuscar = correccion || lectura.estado === 'lista';
+  useEffect(() => {
+    if (!puedeAprobar || !listaParaBuscar) return;
+    const base = correccion ? doc.ficha : ficha;
+    // Lo que ya se confirmó («el documento no indica…») no se vuelve a buscar.
+    const confirmados = doc.sin_dato_en_documento?.campos || [];
+    const faltaDestinatario = TIPOS_CON_DESTINATARIO.includes(sinTildes(base.tipo)) && !(base.destinatario || '').trim()
+      && !confirmados.includes('el destinatario');
+    const faltaFecha = !base.fecha && !editados.current.has('fecha') && !confirmados.includes('la fecha');
+    if (!faltaFecha && !faltaDestinatario) return;
+    const controlador = new AbortController();
+    setBusquedaFaltantes({ estado: 'buscando' });
+    const anio = !correccion && /^\d{4}$/.test(String(base.anio || '')) ? '?anio=' + base.anio : '';
+    api('/documentos/' + doc.id + '/faltantes' + anio, { method: 'POST', signal: controlador.signal }).then(r => {
+      const nuevos = Object.fromEntries(Object.entries(r.valores).filter(([campo]) => !editados.current.has(campo)));
+      if (Object.keys(nuevos).length) {
+        Object.keys(nuevos).forEach(campo => editados.current.add(campo));
+        setFicha(actual => ({ ...actual, ...nuevos }));
+        setLectura(actual => ({ ...actual, documento: { ...actual.documento, evidencia: { ...actual.documento.evidencia, ...r.evidencia } } }));
+        setModificada(true);
+        setCampo(Object.keys(nuevos)[0]);
+      }
+      setBusquedaFaltantes({ estado: 'lista', encontrados: nuevos, faltan: r.siguen_faltando });
+    }).catch(err => { if (!controlador.signal.aborted) setBusquedaFaltantes({ estado: 'error', error: err.message }); });
+    return () => controlador.abort();
+  }, [doc.id, listaParaBuscar]);
   useEffect(() => {
     if (correccion) { baseFicha.current = JSON.stringify(ficha); setLectura({ documento: doc, estado: 'lista' }); return; }
     const controlador = new AbortController();
@@ -304,6 +459,31 @@ function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar }
     });
     return () => controlador.abort();
   }, [doc, intento]);
+  // Igual que el servidor (datos_faltantes): la correspondencia y las conformidades van dirigidas a alguien.
+  const ausentes = [!ficha.fecha && 'la fecha',
+    TIPOS_CON_DESTINATARIO.includes(sinTildes(ficha.tipo)) && !(ficha.destinatario || '').trim() && 'el destinatario'].filter(Boolean);
+  // Lo ya confirmado en una revisión anterior no se vuelve a pedir.
+  const confirmadosSinDato = ausentes.filter(campo => (doc.sin_dato_en_documento?.campos || []).includes(campo));
+  const faltantes = ausentes.filter(campo => !confirmadosSinDato.includes(campo));
+  // Motivo de la revisión escrito solo: qué campos cambiaron (antes → ahora) y qué se confirmó en el PDF.
+  const motivoAutomatico = (() => {
+    const mostrar = (clave, valor) => {
+      const texto = String(valor ?? '').trim();
+      if (!texto) return '(vacío)';
+      if (clave === 'fecha' && /^\d{4}-\d{2}-\d{2}$/.test(texto)) return texto.split('-').reverse().join('/');
+      return texto.length > 90 ? '«' + texto.slice(0, 87) + '…»' : '«' + texto + '»';
+    };
+    const cambios = campos.filter(([clave]) => String(doc.ficha[clave] ?? '').trim() !== String(ficha[clave] ?? '').trim())
+      .map(([clave, etiqueta]) => `${etiqueta}: ${mostrar(clave, doc.ficha[clave])} → ${mostrar(clave, ficha[clave])}`);
+    const desdePdf = Object.keys(busquedaFaltantes.encontrados || {}).filter(clave => ficha[clave] === busquedaFaltantes.encontrados[clave]);
+    const partes = [];
+    if (cambios.length) partes.push('Corrección verificada en el PDF. ' + cambios.join('; ') + '.');
+    if (desdePdf.length) partes.push('Leído del PDF y comparado con el documento: ' + desdePdf.map(c => (campos.find(([k]) => k === c) || [c, c])[1].toLowerCase()).join(', ') + '.');
+    if (nombreManual && nombreManual !== (doc.nombre_personalizado || '')) partes.push(`Nombre del archivo: «${nombreManual}».`);
+    if (faltantes.length && confirmarIncompleta) partes.push(`Se revisó el PDF: el documento no indica ${faltantes.join(' ni ')}.`);
+    return partes.join(' ');
+  })();
+  useEffect(() => { if (correccion && !motivoManual) setObservacion(motivoAutomatico); }, [motivoAutomatico, motivoManual, correccion]);
   const propuesta = ficha.tipo && ficha.numero && ficha.anio ? (ficha.tipo.toUpperCase() + ' N° ' + codigo + '.pdf').replace(/[<>:"/\\|?*]/g, '-') : '';
   const evidencia = lectura.documento.evidencia[campo];
   const [coincidencias,setCoincidencias]=useState([]);
@@ -319,7 +499,8 @@ function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar }
     setError('');
     guardada.current = true;
     try { await guardar(doc, { ...ficha, anio: Number(ficha.anio), fecha: ficha.fecha || null,
-      version: lectura.documento.version ?? 0, observacion, confirmar_discrepancia: confirmar, nombre_documento: nombreManual }); }
+      version: lectura.documento.version ?? 0, observacion, confirmar_discrepancia: confirmar, nombre_documento: nombreManual,
+      ...(faltantes.length > 0 && confirmarIncompleta ? { confirmar_incompleta: true } : {}) }); }
     catch (err) { guardada.current = false; setError(err.message); }
     finally { setBusy(false); }
   }
@@ -339,6 +520,11 @@ function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar }
         {!correccion && <button type="button" disabled={busy || lectura.estado === 'leyendo'} onClick={() => setIntento(n => n + 1)}>Volver a leer PDF</button>}
       </div>
       {lectura.estado === 'leyendo' && <p className="suave" role="status">Leyendo el PDF para completar la ficha…</p>}
+      {busquedaFaltantes.estado === 'buscando' && <p className="suave" role="status">Buscando en el PDF los datos que faltan… (puede tardar unos segundos)</p>}
+      {busquedaFaltantes.estado === 'lista' && Object.keys(busquedaFaltantes.encontrados).length > 0 && <p className="destino" role="status">
+        Se encontró en el PDF: {Object.entries(busquedaFaltantes.encontrados).map(([campo, valor]) => campo === 'fecha' ? 'fecha ' + String(valor).split('-').reverse().join('/') : campo + ' «' + String(valor).slice(0, 80) + '»').join('; ')}. Compáralo con el PDF antes de guardar.</p>}
+      {busquedaFaltantes.estado === 'lista' && busquedaFaltantes.faltan?.length > 0 && <p className="aviso">No se pudo leer {busquedaFaltantes.faltan.join(' ni ')} en el PDF (sello encima o escaneo borroso). Escríbelo mirando el documento.</p>}
+      {busquedaFaltantes.estado === 'error' && <p className="aviso" role="alert">No se pudo volver a leer el PDF: {busquedaFaltantes.error}</p>}
       {lectura.estado === 'error' && <p className="aviso" role="alert">{lectura.error}</p>}
       {lectura.documento.avisos.map(aviso => <p className="aviso" key={aviso}>{aviso}</p>)}
       {lectura.documento.sugerencia_nombre?.titulo && !ficha.tipo ? <p className="destino">Se identificó el título del documento. Puedes guardarlo con «Editar nombre» sin inventar un código municipal.</p> : lectura.documento.campos_por_verificar?.length > 0 && <p className="aviso">Verifica estos campos: {lectura.documento.campos_por_verificar.join(', ')}. Completa únicamente información verificable.</p>}
@@ -346,7 +532,8 @@ function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar }
         <NombreDocumento api={api} documento={lectura.documento} sugerido={propuesta} borrador={nombreManual || undefined} permitido={puedeEditarNombre} deshabilitado={busy || lectura.estado === 'leyendo'} alEditar={setNombreManual} alProcesar={setBusy} alGuardar={guardado => setLectura({documento:guardado,estado:'lista'})} />
         <p>{ficha.anio && ficha.tipo && ficha.movimiento ? ruta([ficha.anio, ficha.tipo, ficha.movimiento === 'Emitido' ? 'Emitidos' : 'Recibidos']) : 'Completa año, tipo y movimiento para ver el destino.'}</p>
       </div>
-      <div className="campos">{campos.map(([key, label, choices]) => {
+      <div className="campos">{campos.map(([key, label, opciones]) => {
+        const choices = opciones === 'tipos' ? tipos : opciones;
         const props = {
           'aria-label': label,
           value: ficha[key] ?? '', required: requeridos.includes(key),
@@ -357,7 +544,7 @@ function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar }
             setFicha({ ...ficha, [key]: e.target.value });
           },
         };
-        return <React.Fragment key={key}>{({tipo:'Identificación del documento',remitente:'Personas y ubicación',asunto:'Contenido'})[key] && <h4 className="grupo-campos">{({tipo:'Identificación del documento',remitente:'Personas y ubicación',asunto:'Contenido'})[key]}</h4>}<label className={key === 'asunto' ? 'ancho' : ''}>{label}{requeridos.includes(key) && <span aria-hidden="true"> *</span>}
+        return <React.Fragment key={key}>{({tipo:'Identificación del documento',remitente:'Personas y ubicación',asunto:'Contenido'})[key] && <h4 className="grupo-campos">{({tipo:'Identificación del documento',remitente:'Personas y ubicación',asunto:'Contenido'})[key]}</h4>}<label className={key === 'asunto' || (key === 'destinatario' && (ficha.destinatario || '').includes('; ')) ? 'ancho' : ''}><span className="etiqueta-campo">{label}{requeridos.includes(key) && <span className="obligatorio" aria-hidden="true">&nbsp;*</span>}</span>
           {key === 'asunto' ? <><textarea {...props} rows={3} maxLength={500} placeholder="Se completa desde el PDF cuando se identifica el asunto." /><small className="suave">Asunto extraído del documento; comprueba el texto antes de guardar.</small>
             <div className="verificacion-asunto">
               {ficha.asunto && lectura.documento.evidencia.asunto?.contextual && <p className="aviso">Se completó automáticamente con un extracto de VISTO. Es una sugerencia de contexto: comprueba si corresponde al asunto; la decisión no aparece en las páginas disponibles.</p>}
@@ -365,8 +552,8 @@ function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar }
               {ficha.asunto && lectura.documento.evidencia.asunto && <small>Fuente: {lectura.documento.evidencia.asunto.origen || 'Etiqueta ASUNTO'} · Página {lectura.documento.evidencia.asunto.pagina || 1}</small>}
               <button type="button" onClick={()=>{setCampo('asunto');setPaginaIA(lectura.documento.evidencia.asunto?.pagina || 1);}}>Verificar asunto en el PDF</button>
               {!ficha.asunto && <button type="button" disabled={busy || lectura.estado==='leyendo'} onClick={()=>{editados.current.delete('asunto');setIntento(n=>n+1);}}>Volver a reconocer el asunto</button>}
-            </div></> : choices ? <select {...props}><option value="">Seleccionar</option>{choices.map(value => <option key={value}>{value}</option>)}</select>
-            : <input {...props} type={key === 'fecha' ? 'date' : key === 'anio' ? 'number' : 'text'} min={key === 'anio' ? 1900 : undefined} max={key === 'anio' ? 9999 : undefined} step={key === 'anio' ? 1 : undefined} placeholder={key === 'anio' ? String(new Date().getFullYear()) : key === 'ubicacion_fisica' ? 'Indica estante, caja o archivador' : key === 'presentado_por' ? 'Solo si consta en el documento o cargo' : 'Sin dato legible en el documento'} pattern={key === 'numero' ? '[0-9]{1,8}(-[A-Za-z]{1,4})?' : undefined} />}
+            </div></> : key === 'destinatario' && (ficha.destinatario || '').includes('; ') ? <><textarea {...props} rows={Math.min(8, (ficha.destinatario || '').split('; ').length + 1)} maxLength={2000} /><small className="suave">{(ficha.destinatario || '').split('; ').length} destinatarios, separados por «; ».</small></> : choices ? <select {...props}><option value="">Seleccionar</option>{choices.map(value => <option key={value}>{value}</option>)}</select>
+            : <input {...props} type={key === 'fecha' ? 'date' : key === 'anio' ? 'number' : 'text'} min={key === 'anio' ? 1900 : undefined} max={key === 'anio' ? anioMaximo || new Date().getFullYear() + 1 : key === 'fecha' ? `${anioMaximo || new Date().getFullYear() + 1}-12-31` : undefined} step={key === 'anio' ? 1 : undefined} placeholder={key === 'anio' ? String(new Date().getFullYear()) : key === 'ubicacion_fisica' ? 'Indica estante, caja o archivador' : key === 'presentado_por' ? 'Solo si consta en el documento o cargo' : 'Sin dato legible en el documento'} pattern={key === 'numero' ? '[0-9]{1,8}(-[A-Za-z]{1,4})?' : undefined} />}
           {['remitente','destinatario','presentado_por','ubicacion_fisica'].includes(key) && <small className="suave">{lectura.documento.evidencia[key] ? `Fuente: ${lectura.documento.evidencia[key].origen || 'Texto del PDF'} · Página ${lectura.documento.evidencia[key].pagina || 1}` : key === 'ubicacion_fisica' ? 'No consta en el PDF. Selecciona una ubicación del archivo físico.' : key === 'presentado_por' ? 'Solo se completa si el documento identifica expresamente al presentante.' : 'No se encontró una persona o dependencia identificable en el documento.'}</small>}
           {key === 'numero' && lectura.documento.evidencia.numero?.validacion === 'consenso_ocr' && <small className="suave">Encabezado comprobado con {lectura.documento.evidencia.numero.lecturas} lecturas OCR. Puedes contrastarlo seleccionando este campo.</small>}
           {key === 'movimiento' && <small className="suave">Respecto a Gerencia Municipal. {lectura.documento.evidencia.movimiento?.origen || 'Confirma quién emite y quién recibe.'}</small>}
@@ -374,15 +561,24 @@ function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar }
       })}</div>
       <datalist id="ubicaciones-disponibles">{catalogos.ubicaciones_fisicas.map(u => <option key={u.id} value={u.observaciones || u.codigo}>{u.codigo}</option>)}</datalist>
       {(correccion || (ficha.fecha && String(ficha.fecha).slice(0,4) !== String(ficha.anio))) && <div className="aviso">
-        <label>Motivo de la revisión<textarea value={observacion} onChange={e => setObservacion(e.target.value)} minLength={15} maxLength={2000} required placeholder="Explica la corrección o la discrepancia que verificaste en el PDF." /></label>
-        {ficha.fecha && String(ficha.fecha).slice(0,4) !== String(ficha.anio) && <label className="check-linea"><input type="checkbox" checked={confirmar} onChange={e => setConfirmar(e.target.checked)} required />Verifiqué que el PDF contiene esta diferencia entre fecha y año. Conservar los valores con mi justificación.</label>}
+        <label>Motivo de la revisión{!correccion && <span className="suave"> (opcional)</span>}<textarea rows={correccion ? 4 : 2} value={observacion} onChange={e => { setMotivoManual(true); setObservacion(e.target.value); }} minLength={correccion ? 10 : undefined} maxLength={2000} required={correccion} placeholder={correccion ? 'Se escribe solo al cambiar un campo. También puedes redactarlo tú.' : 'Opcional: anota lo que verificaste en el PDF.'} />
+          {correccion && <small className="suave">{motivoManual ? <>Motivo escrito a mano. <button type="button" className="enlace" onClick={() => setMotivoManual(false)}>Volver al motivo automático</button></> : 'Se completa solo con los cambios de la ficha; puedes editarlo.'}</small>}</label>
+        {ficha.fecha && String(ficha.fecha).slice(0,4) !== String(ficha.anio) && <label className="check-linea"><input type="checkbox" checked={confirmar} onChange={e => setConfirmar(e.target.checked)} required />Verifiqué en el PDF que la fecha y el año son correctos aunque no coincidan.</label>}
+      </div>}
+      {confirmadosSinDato.length > 0 && <p className="destino" role="status">Ya confirmado en una revisión anterior: el documento no indica {confirmadosSinDato.join(' ni ')}. Si lo encuentras en el PDF, puedes escribirlo arriba.</p>}
+      {faltantes.length > 0 && <div className="aviso aviso-faltantes" role="status">
+        <strong>Falta {faltantes.join(' y ')}.</strong> Búscalo en el PDF (sellos, firma, pie de página) y complétalo arriba.
+        <label className="check-linea"><input type="checkbox" checked={confirmarIncompleta} onChange={e => setConfirmarIncompleta(e.target.checked)} required />Revisé el PDF y el documento no indica {faltantes.join(' ni ')}.</label>
       </div>}
       <Historial api={api} id={doc.id} />
       {coincidencias.length > 0 && <div className="aviso">
         <strong>Ya existe un documento con este código.</strong>
         {coincidencias.map(item => <p key={item.id}>{item.ficha.asunto} <button type="button" onClick={() => abrir(item)}>Ver registro</button></p>)}
       </div>}
-      {puedeAprobar ? <button className="primario aprobar-ficha" disabled={busy || lectura.estado === 'leyendo'}>{busy ? 'Guardando…' : correccion ? 'Guardar corrección' : 'Aprobar ficha'}</button>
+      {puedeAprobar ? <div className="barra-aprobar">
+          <small>{ficha.anio && ficha.tipo && ficha.movimiento ? 'Se guardará en ' + ruta([ficha.anio, ficha.tipo, ficha.movimiento === 'Emitido' ? 'Emitidos' : 'Recibidos']) : 'Completa los campos obligatorios'}</small>
+          <button className="primario aprobar-ficha" disabled={busy || lectura.estado === 'leyendo'}>{busy ? 'Guardando…' : correccion ? 'Guardar corrección' : 'Aprobar ficha'}</button>
+        </div>
         : <p>La ficha está pendiente de aprobación por un revisor.</p>}
       {error && <p className="error" role="alert">{error}</p>}
     </form>
@@ -392,11 +588,19 @@ function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar }
 const FILAS_POR_PAGINA = 8;
 const estadosLote = [
   ['todos', 'Procesados'],
-  ['nuevo', 'Registrados'],
-  ['duplicado', 'Duplicados'],
+  ['archivado', 'Archivados'],
+  ['revisar', 'Por revisar'],
+  ['duplicado', 'Ya estaban'],
   ['error', 'Con errores'],
 ];
-const estadoLote = item => item.error ? 'error' : item.duplicado ? 'duplicado' : 'nuevo';
+// Un solo estado por PDF: lo que quedó en el archivo, lo que falta revisar y lo que ya existía.
+const estadoLote = item => {
+  const estado = item.documento?.estado;
+  if (item.error) return 'error';
+  if (estado === 'aprobado' || estado === 'vinculado') return item.duplicado ? 'duplicado' : 'archivado';
+  if (estado === 'pendiente') return 'revisar';
+  return item.duplicado ? 'duplicado' : 'revisar';
+};
 
 function ListaArchivos({ filas, vacio, compacta = false, ocupado = false }) {
   const [pagina, setPagina] = useState(0);
@@ -412,7 +616,7 @@ function ListaArchivos({ filas, vacio, compacta = false, ocupado = false }) {
         <div className="archivo-identidad"><strong>{compacta && fila.ver ? <button type="button" className="nombre-pdf" onClick={fila.ver}><Icono nombre="description" /><span>{archivo}</span></button> : archivo}</strong>
           {!compacta && partes.length > 0 && <small>{partes.join(' / ')}</small>}
           {fila.sugerencia && <small>Nombre sugerido: {fila.sugerencia}</small>}
-          {fila.detalle && (compacta ? <details className="detalle-pendiente"><summary>Motivo de revisión</summary><p>{fila.detalle}</p></details> : <small>{fila.detalle}</small>)}
+          {fila.detalle && <small className={compacta ? 'motivo-pendiente' : undefined}>{compacta && <strong>Por qué no se archivó: </strong>}{fila.detalle}</small>}
           {fila.error && <small className="archivo-error">{fila.error}</small>}
         </div>
         {!compacta && <span className={'archivo-estado ' + fila.estado}>{fila.etiqueta}</span>}
@@ -434,7 +638,7 @@ function ListaArchivos({ filas, vacio, compacta = false, ocupado = false }) {
 
 function ResultadoLote({ lote, total, procesando, abrir }) {
   const [filtro, setFiltro] = useState('todos');
-  const cantidades = { todos: lote.length, nuevo: 0, duplicado: 0, error: 0 };
+  const cantidades = { todos: lote.length, archivado: 0, revisar: 0, duplicado: 0, error: 0 };
   lote.forEach(item => { cantidades[estadoLote(item)] += 1; });
   const filas = lote.map((item, index) => {
     const estado = estadoLote(item);
@@ -443,7 +647,8 @@ function ResultadoLote({ lote, total, procesando, abrir }) {
     return {
       id: index, origen: item.origen, estado, error: item.error,
       detalle: aprobado ? ruta(item.documento.carpeta) : item.documento?.motivo_revision,
-      etiqueta: estado === 'error' ? 'Error de carga' : aprobado ? 'Archivado' : vinculado ? 'Vinculado' : estado === 'duplicado' ? 'PDF idéntico' : 'Por revisar',
+      etiqueta: estado === 'error' ? 'Error de carga' : estado === 'duplicado' ? (aprobado || vinculado ? 'Ya estaba archivado' : 'PDF idéntico')
+        : aprobado ? 'Archivado' : vinculado ? 'Vinculado' : 'Por revisar',
       accion: aprobado || vinculado ? 'Ver PDF' : 'Revisar ficha',
       abrir: item.documento && (() => abrir(item.documento)),
     };
@@ -489,6 +694,7 @@ function App() {
   const [alertasTramites, setAlertasTramites] = useState(0);
   const [vistaInicio, setVistaInicio] = useState('resumen');
   const [docs, setDocs] = useState([]);
+  const [cambiandoClave, setCambiandoClave] = useState(false);
   const [resumenArchivo,setResumenArchivo]=useState({aprobados:0,grupos:[]});
   const [paginaCarpeta,setPaginaCarpeta]=useState(1);
   const [documentosCarpeta,setDocumentosCarpeta]=useState({items:[],total:0});
@@ -501,9 +707,9 @@ function App() {
   const anioActual = new Date().getFullYear();
   const anios = [...new Set([
     ...aniosGuardados,
-    ...resumenArchivo.grupos.map(g=>g.anio).filter(Boolean),
+    ...resumenArchivo.grupos.map(g=>g.anio).filter(anio => anio && anio <= anioActual + 1),
     ...Array.from({ length: Math.max(1, anioActual - 2023 + 1) }, (_, i) => 2023 + i),
-    ...[...docs, ...pendientes].map(doc => Number(doc.ficha?.anio)).filter(anio => Number.isInteger(anio) && anio >= 1900 && anio <= 9999),
+    ...[...docs, ...pendientes].map(doc => Number(doc.ficha?.anio)).filter(anio => Number.isInteger(anio) && anio >= 1900 && anio <= anioActual + 1),
   ])].sort((a, b) => b - a);
   const [resultados, setResultados] = useState(null);
   const [versionBusqueda, setVersionBusqueda] = useState(0);
@@ -513,6 +719,8 @@ function App() {
   const [niveles, setNiveles] = useState([]);
   const [destacado, setDestacado] = useState(null);
   const [revision, setRevision] = useState(null);
+  // Fichas incompletas ya abiertas en esta ronda: al guardar se pasa a la siguiente que no se haya visto.
+  const vistasIncompletas = useRef(new Set());
   const [visor, setVisor] = useState(null);
   const [lote, setLote] = useState([]);
   const [carga, setCarga] = useState({ id: 0, total: 0 });
@@ -528,6 +736,21 @@ function App() {
   const selectorCarpeta = useRef(null);
   const [error, setError] = useState('');
   const [aviso, setAviso] = useState('');
+  const [ultimoGuardado, setUltimoGuardado] = useState(null);
+  const [revisadosSesion, setRevisadosSesion] = useState(0);
+  const [iaHabilitada, setIaHabilitada] = useState(true);
+
+  // Ley de Jakob: atajo «/» para buscar, como en la mayoría de sitios.
+  useEffect(() => {
+    const atajo = event => {
+      if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) || document.activeElement?.isContentEditable) return;
+      const campo = document.querySelector('.busqueda-portada input[name="q"], .panel-busqueda input[type="search"]');
+      if (campo) { event.preventDefault(); campo.focus(); }
+    };
+    window.addEventListener('keydown', atajo);
+    return () => window.removeEventListener('keydown', atajo);
+  }, []);
 
   useEffect(() => {
     const controlador = new AbortController();
@@ -590,10 +813,20 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
       throw err;
     })])
       .then(([s, aprobados, porRevisar, guardados]) => {
+        api('/ia/estado').then(r => { if (activa) setIaHabilitada(r.habilitada !== false); }).catch(() => {});
         if (activa) { setSesion(s); setDocs(aprobados.recientes); setResumenArchivo(aprobados); setPendientes(porRevisar); setAniosGuardados(guardados); }
       }).catch(err => { if (activa) setError(err.message); });
     return () => { activa = false; };
   }, [user]);
+
+  // Si el código del servidor cambió después de encenderlo, sigue funcionando la versión anterior:
+  // se avisa para reiniciarlo antes de que aparezcan errores que no corresponden.
+  useEffect(() => {
+    if (!sesion) return;
+    const revisar = () => api('/sesion').then(s => setSesion(actual => actual && { ...actual, reinicio_pendiente: s.reinicio_pendiente })).catch(() => {});
+    const reloj = setInterval(revisar, 5 * 60 * 1000);
+    return () => clearInterval(reloj);
+  }, [Boolean(sesion)]);
 
   function navegar(vista) {
     if (!permitirSalida()) return false;
@@ -768,22 +1001,50 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
     const guardado = await api('/documentos/' + doc.id + (doc.estado === 'aprobado' ? '/ficha' : '/aprobar'), {
       method: doc.estado === 'aprobado' ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ficha),
     });
-    setRevision(null);
     setResultados(null);
-    setPendientes(actuales => actuales.filter(item => item.id !== guardado.id));
-    if (doc.estado === 'aprobado') abrirCarpeta(guardado.carpeta);
-    else navegar('carga');
-    setAviso((doc.estado === 'aprobado' ? 'Ficha corregida: ' : 'Documento archivado como ') + guardado.nombre);
+    const restantes = pendientes.filter(item => item.id !== guardado.id && item.id !== doc.id);
+    setPendientes(restantes);
+    const siguiente = doc.estado !== 'aprobado' && restantes[0];
+    let siguienteIncompleta = null, quedanIncompletas = 0;
+    if (doc.estado === 'aprobado' && doc.enColaIncompletas) {
+      // Se corrigió desde «Fichas incompletas»: se sigue con la próxima ficha incompleta aún no abierta.
+      vistasIncompletas.current.add(doc.id);
+      try {
+        const cola = await api('/documentos?incompletas=true&pagina=1&limite=100');
+        const resto = (cola.items || []).filter(d => Array.isArray(d.faltantes) && d.faltantes.length && !vistasIncompletas.current.has(d.id));
+        siguienteIncompleta = resto[0] || null;
+        quedanIncompletas = resto.length;
+      } catch { /* Sin la lista se vuelve a la carpeta, como antes. */ }
+    }
+    if (siguienteIncompleta) {
+      setRevision({ ...siguienteIncompleta, enColaIncompletas: true });
+      requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+    }
+    else if (doc.estado === 'aprobado') { setRevision(null); abrirCarpeta(guardado.carpeta); }
+    else if (siguiente) {
+      // Se continúa con el siguiente pendiente sin volver a la lista.
+      setRevision(siguiente);
+      setRevisadosSesion(n => n + 1);
+      requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+    }
+    else { setRevision(null); navegar('carga'); setRevisadosSesion(0); }
+    setUltimoGuardado(guardado);
+    setAviso((doc.estado === 'aprobado' ? 'Ficha corregida: ' : 'Documento archivado como ') + guardado.nombre +
+      (siguienteIncompleta ? `. Continúa con la siguiente: ${quedanIncompletas === 1 ? 'queda' : 'quedan'} ${plural(quedanIncompletas, 'ficha incompleta', 'fichas incompletas')}.` :
+        doc.enColaIncompletas ? '. No quedan fichas incompletas por completar.' :
+        siguiente ? `. Continúa con el siguiente: quedan ${plural(restantes.length, 'documento')} por revisar.` :
+        doc.estado !== 'aprobado' ? '. No quedan documentos por revisar.' : ''));
     setLote(prev => prev.map(item => item.documento?.id === guardado.id ? { ...item, documento: guardado } : item));
     try { await recargar(); }
     catch (err) { setError('El documento se aprobó. No se pudo actualizar el listado: ' + err.message); }
-    if (doc.estado !== 'aprobado') requestAnimationFrame(() => {
+    if (doc.estado !== 'aprobado' && !siguiente) requestAnimationFrame(() => {
       const bandeja = document.querySelector('.espacio-carga .panel-pendientes');
       bandeja?.scrollIntoView({block:'start',behavior:'instant'});
       bandeja?.focus({preventScroll:true});
     });
   }
   const puede = accion => sesion?.permisos.includes(accion);
+  const tipos = sesion?.tipos?.length ? sesion.tipos : tiposPredeterminados;
   function abrirDesdeCarga(doc) {
     if (doc.estado !== 'pendiente') setVisor(doc);
     else setRevision(doc);
@@ -815,7 +1076,7 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
     [['Años del archivo', anios.map(String)]],
     [
       ...seccionesDocumentales.map(([titulo, carpetas]) => [titulo, carpetas.map(([clave]) => clave)]),
-      ['Otros tipos documentales', ['Otro', ...subcarpetasDetectadas.filter(tipo => !etiquetasCarpeta.has(tipo))]],
+      ['Otros tipos documentales', [...new Set(['Otro', ...tipos.filter(tipo => !etiquetasCarpeta.has(tipo)), ...subcarpetasDetectadas.filter(tipo => !etiquetasCarpeta.has(tipo))])]],
     ],
     [['Movimiento documental', ['Emitidos', 'Recibidos']]],
   ][niveles.length] || [];
@@ -828,14 +1089,15 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
     <div className={sesion ? 'espacio-gerencia' : undefined}>
     {sesion && <nav className="menu-gerencia" aria-label="Secciones del archivo">
       <div className="menu-titulo">Mi archivo</div>
-      {pantallas.map(([key, label, icono]) =>
+      {pantallas.filter(([key]) => (key !== 'carga' || puede('cargar') || puede('aprobar')) && (key !== 'asistente' || iaHabilitada)).map(([key, label, icono]) =>
       <button key={key} aria-current={pantalla === key ? 'page' : undefined} onClick={() => navegar(key)}>
         <Icono nombre={icono} />{label}
         {key === 'carga' && pendientes.length > 0 && <span className="menu-contador">{pendientes.length}</span>}
         {key === 'expedientes' && alertasTramites > 0 && <span className="menu-contador" title="Trámites vencidos o próximos a vencer">{alertasTramites}</span>}
       </button>)}
       {user.rol === 'admin' && <button aria-current={pantalla === 'gestion' ? 'page' : undefined} onClick={() => navegar('gestion')}><Icono nombre="settings" />Administración</button>}
-      <div className="menu-pie"><Icono nombre="account_circle" /><span>{user.nombre || 'Mi cuenta'}<small>{user.rol === 'admin' ? 'Administrador' : 'Personal de Gerencia'}</small></span></div>
+      <div className="menu-pie"><Icono nombre="account_circle" /><span>{user.nombre || 'Mi cuenta'}<small>{user.rol === 'admin' ? 'Administrador' : 'Personal de Gerencia'}</small>
+        <button type="button" className="cambiar-clave" onClick={() => setCambiandoClave(true)}><Icono nombre="key" />Cambiar contraseña</button></span></div>
     </nav>}
     <main id="contenido-principal" tabIndex={-1} className={"marco" + (pantalla === "inicio" ? " inicio-compacto" : "")}>
       {user === undefined && <p role="status">Verificando sesión…</p>}
@@ -843,8 +1105,11 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
       {user === null && <Login alIngresar={setUser} />}
       {user && error && !sesion && <button type="button" onClick={cerrarSesion}>Ingresar con otra cuenta</button>}
       {error && <p className="error" role="alert">{error}</p>}
-      {aviso && <p className="aviso" role="status">{aviso}</p>}
+      {aviso && <p className="aviso aviso-accion" role="status"><span>{aviso}</span>
+        {ultimoGuardado?.carpeta && /archivado|corregida/i.test(aviso) && <button type="button" onClick={() => { setRevision(null); abrirCarpeta(ultimoGuardado.carpeta, ultimoGuardado.id); }}>Ver en su carpeta</button>}
+        <button type="button" className="cerrar-aviso" aria-label="Cerrar mensaje" onClick={() => setAviso('')}>×</button></p>}
       {!sesion && user && !error && <p role="status">Conectando con el archivo…</p>}
+      {sesion?.reinicio_pendiente && <p className="aviso-reinicio" role="alert"><strong>El sistema se actualizó, pero el servidor sigue con la versión anterior.</strong> Reinicia el backend (cierra su ventana y vuelve a abrirlo) y luego pulsa Ctrl+F5. Mientras tanto, algunas acciones pueden fallar.</p>}
       {sesion && pantalla === 'inicio' && <section className="inicio-unificado">
         <div className="inicio-titulo inicio-bienvenida"><div><h1>Archivo de Gerencia</h1><p className="suave">Busca, consulta y organiza tus documentos.</p></div></div>
         <div className="inicio-vistas" role="group" aria-label="Organizar el inicio">
@@ -852,12 +1117,15 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
         </div>
       </section>}
       {sesion && pantalla === 'inicio' && vistaInicio === 'resumen' && <>
+        {puede('aprobar') && pendientes.length > 0 && <button type="button" className="aviso-revision-movil" onClick={() => navegar('carga')}>
+          <Icono nombre="pending_actions" /><span><strong>{plural(pendientes.length, 'documento')} por revisar</strong><small>Toca para abrir la bandeja de revisión</small></span><span aria-hidden="true">→</span>
+        </button>}
         <section className="portada">
           <div className="fila"><div><h2>Buscar un documento</h2></div>
             {puede('cargar') && <button type="button" onClick={() => { setRevision(null); navegar('carga'); }}><Icono nombre="upload_file" /> Cargar documentos</button>}
           </div>
           <form className="busqueda-portada busqueda-con-filtros" onSubmit={buscarDesdeInicio}>
-            <label className="busqueda-texto"><span>Qué documento buscas</span><input name="q" type="search" maxLength={200} placeholder="Persona, asunto o número de documento" /></label>
+            <label className="busqueda-texto"><span>Qué documento buscas</span><input name="q" type="search" maxLength={200} placeholder="Persona, asunto o número de documento  ( / )" aria-keyshortcuts="/" /></label>
             <label className="busqueda-selector"><span>Año</span><select name="anio" defaultValue=""><option value="">Todos los años</option>{anios.map(anio => <option key={anio} value={anio}>{anio}</option>)}</select></label>
             <label className="busqueda-selector"><span>Tipo de documento</span><select name="tipo" defaultValue=""><option value="">Todos los tipos</option>{tipos.map(tipo => <option key={tipo} value={tipo}>{tipo}</option>)}</select></label>
             <button className="primario"><Icono nombre="search" /> Buscar</button>
@@ -865,16 +1133,16 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
         </section>
         <section className="carpetas-inicio">
           <div className="fila encabezado-seccion"><h2>Años con documentos</h2><button type="button" onClick={() => abrirCarpeta([])}>Ver todos los años <span aria-hidden="true">→</span></button></div>
-          <div className="carpetas-archivo">{!resumenArchivo.grupos.some(g => g.cantidad > 0) && <p className="vacio">Tus documentos aparecerán aquí después de aprobarlos.</p>}{anios.filter(anio => resumenArchivo.grupos.some(g => String(g.anio) === String(anio) && g.cantidad > 0)).map(anio => <button type="button" key={anio} onClick={() => abrirCarpeta([String(anio)])}>
+          <div className="carpetas-archivo">{!resumenArchivo.grupos.some(g => g.cantidad > 0) && <div className="vacio vacio-accion"><p>Tus documentos aparecerán aquí después de aprobarlos.</p>{puede('cargar') && <button type="button" className="primario" onClick={() => navegar('carga')}><Icono nombre="upload_file" /> Cargar los primeros documentos</button>}</div>}{anios.filter(anio => resumenArchivo.grupos.some(g => String(g.anio) === String(anio) && g.cantidad > 0)).map(anio => <button type="button" key={anio} onClick={() => abrirCarpeta([String(anio)])}>
             <span className="carpeta-icono"><Icono nombre="folder" /></span>
-            <span className="carpeta-nombre"><strong>{anio}</strong><small>{resumenArchivo.grupos.filter(g => String(g.anio) === String(anio)).reduce((n,g)=>n+g.cantidad,0)} documentos</small></span>
+            <span className="carpeta-nombre"><strong>{anio}</strong><small>{plural(resumenArchivo.grupos.filter(g => String(g.anio) === String(anio)).reduce((n,g)=>n+g.cantidad,0), 'documento')}</small></span>
             <span className="carpeta-flecha" aria-hidden="true">↗</span>
           </button>)}</div>
         </section>
         <div className="inicio-paneles">
           <section aria-labelledby="ultimos-registros">
             <div className="encabezado-seccion"><h2 id="ultimos-registros">Últimos registros</h2></div>
-            <Registros docs={[...docs].sort((a,b) => b.aprobado.localeCompare(a.aprobado)).slice(0, 4)} abrir={setVisor} carpeta={abrirCarpeta} />
+            <Registros docs={[...docs].sort((a,b) => String(b.aprobado || '').localeCompare(String(a.aprobado || ''))).slice(0, 4)} abrir={setVisor} carpeta={abrirCarpeta} />
           </section>
           <section aria-labelledby="revision-inicio">
             <div className="encabezado-seccion"><h2 id="revision-inicio">Por revisar</h2></div>
@@ -883,6 +1151,7 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
                 <Icono nombre="description" /><span>{doc.original}</span><span className="accion-revisar">Revisar →</span>
               </button>
             </li>)}</ul> : <p className="vacio">No hay fichas pendientes.</p>}
+            {puede('aprobar') && <FichasIncompletas recarga={docs} corregir={doc => { vistasIncompletas.current = new Set(); setRevision({ ...doc, enColaIncompletas: true }); navegar('carga'); }} />}
           </section>
         </div>
       </>}
@@ -921,7 +1190,7 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
             <option value="">Seleccionar año</option>{anios.map(anio => <option key={anio} value={anio}>{anio}</option>)}
           </select>
         </label>
-        {puede('cargar') && <button type="button" className="crear-anio" onClick={() => { setCreandoAnio(!creandoAnio); setNuevoAnio(String(Math.max(anioActual, ...anios) + 1)); }}><Icono nombre="add" />Crear año</button>}
+        {puede('aprobar') && <button type="button" className="crear-anio" onClick={() => { setCreandoAnio(!creandoAnio); setNuevoAnio(String(Math.max(anioActual, ...anios) + 1)); }}><Icono nombre="add" />Crear año</button>}
         {creandoAnio && <form className="formulario-anio" onSubmit={async event => {
           event.preventDefault(); setGuardandoAnio(true); setError('');
           try {
@@ -930,7 +1199,7 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
             setCreandoAnio(false); abrirCarpeta([String(resultado.anio)]);
           } catch (err) { setError(err.status === 404 ? 'Reinicia el backend para activar la opción Crear año.' : err.message); } finally { setGuardandoAnio(false); }
         }}>
-          <label>Nuevo año<input type="number" min="1900" max="9999" step="1" required value={nuevoAnio} onChange={e => setNuevoAnio(e.target.value)} disabled={guardandoAnio} /></label>
+          <label>Nuevo año<input type="number" min="1900" max={sesion.anio_maximo || anioActual + 1} step="1" required value={nuevoAnio} onChange={e => setNuevoAnio(e.target.value)} disabled={guardandoAnio} /></label>
           <div className="acciones"><button type="submit" disabled={guardandoAnio}>{guardandoAnio ? 'Guardando…' : 'Guardar'}</button><button type="button" disabled={guardandoAnio} onClick={() => setCreandoAnio(false)}>Cancelar</button></div>
         </form>}
       </div>
@@ -944,7 +1213,7 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
           </div>)}
         </nav>
         {niveles.length === 3 ? <>
-          {cargandoCarpeta ? <p role="status">Cargando documentos…</p> : dentro.length > 0 && <><h2>Documentos aprobados</h2><p className="suave">Ordenados por número, de menor a mayor.</p><Registros docs={dentro} abrir={setVisor} destacado={destacado} /><div className="fila"><small>{documentosCarpeta.total} documentos</small><div className="acciones"><button disabled={paginaCarpeta===1} onClick={()=>setPaginaCarpeta(p=>p-1)}>Anterior</button><span>Página {paginaCarpeta}</span><button disabled={paginaCarpeta*12>=documentosCarpeta.total} onClick={()=>setPaginaCarpeta(p=>p+1)}>Siguiente</button></div></div></>}
+          {cargandoCarpeta ? <p role="status">Cargando documentos…</p> : dentro.length > 0 && <><h2>Documentos aprobados</h2><p className="suave">Ordenados por número, de menor a mayor.</p><Registros docs={dentro} abrir={setVisor} destacado={destacado} /><div className="fila"><small>{plural(documentosCarpeta.total, 'documento')}</small><div className="acciones"><button disabled={paginaCarpeta===1} onClick={()=>setPaginaCarpeta(p=>p-1)}>Anterior</button><span>Página {paginaCarpeta}</span><button disabled={paginaCarpeta*12>=documentosCarpeta.total} onClick={()=>setPaginaCarpeta(p=>p+1)}>Siguiente</button></div></div></>}
         </> : seccionesCarpeta.map(([titulo, carpetas]) => <section className="seccion-carpetas" key={titulo}>
           <h2>{titulo}</h2>
           <div className="carpetas-archivo">{carpetas.map(item => {
@@ -959,7 +1228,7 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
             </button>;
           })}</div>
         </section>)}
-        {niveles.length === 3 && !cargandoCarpeta && !dentro.length && !pendientesCarpeta.length && <p className="vacio">Todavía no hay documentos en esta carpeta.</p>}
+        {niveles.length === 3 && !cargandoCarpeta && !dentro.length && !pendientesCarpeta.length && <div className="vacio vacio-accion"><p>Todavía no hay documentos en esta carpeta.</p>{puede('cargar') && <button type="button" onClick={() => navegar('carga')}><Icono nombre="upload_file" /> Cargar documentos</button>}</div>}
         {(niveles.length === 0 || pendientesCarpeta.length > 0) && <Pendientes eliminar={puede('aprobar') ? eliminarPendiente : undefined} key={niveles.join('/')} documentos={pendientesCarpeta} ver={setVisor}
           revisar={doc => { navegar('carga'); abrirDesdeCarga(doc); }} />}
       </>}
@@ -968,7 +1237,10 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
 
         {revision && <>
           <button type="button" className="volver-revision" aria-label="Volver a carga y revisión" onClick={() => { if (permitirSalida()) setRevision(null); }}><span className="volver-revision-icono" aria-hidden="true"><Icono nombre="arrow_back" /></span><span>Volver a documentos</span></button>
-          <Revision key={revision.id} doc={revision} docs={docs} abrir={setVisor} puedeAprobar={puede('aprobar')} puedeEditarNombre={puede('cargar')} guardar={guardar} />
+          {revision.estado === 'pendiente' && pendientes.length > 0 && <p className="progreso-revision" role="status">
+            <strong>{revisadosSesion > 0 ? `${plural(revisadosSesion, 'revisado')} en esta sesión · ` : ''}{plural(pendientes.length, 'pendiente')}</strong>
+            <progress max={revisadosSesion + pendientes.length} value={revisadosSesion} aria-label="Avance de la revisión" /></p>}
+          <Revision key={revision.id} doc={revision} docs={docs} abrir={setVisor} tipos={tipos} anioMaximo={sesion.anio_maximo} puedeAprobar={puede('aprobar')} puedeEditarNombre={puede('cargar')} guardar={guardar} />
         </>}
         <div className="espacio-carga" hidden={Boolean(revision)}>
           {procesando && progresoEnvio.total > 0 && <section className="panel progreso-envio" aria-label="Envío de documentos"><p role="status">Enviando archivos: {progresoEnvio.enviados} de {progresoEnvio.total}. Mantén esta página abierta hasta terminar el envío.</p><progress aria-label="PDF enviados al servidor" max={progresoEnvio.total} value={progresoEnvio.enviados} /></section>}
@@ -1022,11 +1294,12 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
         </div>
       </>}
       {sesion && pantalla === 'avance' && <Avance api={api} user={user} />}
-      {sesion && pantalla === 'expedientes' && <Expedientes api={api} user={user} abrir={async id=>{try{setVisor(await api('/documentos/'+id));}catch(e){setError(e.message);}}} />}
+      {sesion && pantalla === 'expedientes' && <Expedientes api={api} user={user} tipos={tipos} abrir={async id=>{try{setVisor(await api('/documentos/'+id));}catch(e){setError(e.message);}}} />}
       {sesion && pantalla === 'gestion' && user.rol === 'admin' && <Gestion api={api} user={user} alRestaurar={recargar} />}
       {sesion && pantalla === 'asistente' && <AsistenteArchivo api={api} alAbrir={async(id,pagina)=>{try{const doc=await api('/documentos/'+id);setVisor({...doc,_paginaInicial:pagina});}catch(e){setError(e.message);}}}/>}
     </main>
     </div>
+    {cambiandoClave && <CambiarClave cerrar={() => setCambiandoClave(false)} />}
     {visor && <DocumentoModal key={visor.id} doc={visor} abrir={setVisor} cerrar={() => setVisor(null)} renombrar={visor.estado === 'pendiente' ? puede('cargar') : puede('aprobar')} alRenombrar={async doc => {setVisor(doc);await recargar();}} editar={puede('aprobar') ? doc => {setVisor(null);setRevision(doc);navegar('carga');} : null} />}
   </>;
 }

@@ -64,7 +64,7 @@ h3 { font-size:16px; }
 .revision .campos label { font-size:14px; }
 .revision input,.revision select { min-height:44px; }
 .revision .campos small { font-size:12px; }
-.aprobar-ficha { position:sticky; bottom:16px; margin-top:18px; min-height:44px; box-shadow:0 3px 12px #123e3520; }
+.aprobar-ficha { min-height:44px; flex:none; }
 .gestion-tabs,.ia-tabs { flex-wrap:wrap; }
 .seguimiento .panel { box-shadow:none; }
 @media(min-width:1100px) { .revision>.panel:first-child { position:sticky; top:16px; } .revision .visor iframe { height:65vh; } }
@@ -182,3 +182,83 @@ summary { line-height:1.5; }
 .verificacion-asunto { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-top:8px; }
 .verificacion-asunto>p,.verificacion-asunto>small { flex-basis:100%; }
 .verificacion-asunto button { font-size:13px; }
+
+/* Etiqueta y asterisco de obligatorio en la misma línea. */
+.etiqueta-campo { display:inline; }
+.etiqueta-campo .obligatorio { color:#a33232; }
+
+/* Barra de aprobación: opaca y fija al pie del formulario; ya no tapa la ruta de destino. */
+.barra-aprobar { position:sticky; bottom:0; z-index:2; display:flex; align-items:center; justify-content:space-between; gap:12px; margin:18px -4px 0; padding:12px 4px; background:var(--panel); border-top:1px solid var(--linea); box-shadow:0 -6px 12px -10px #123e3540; }
+.barra-aprobar small { min-width:0; overflow-wrap:anywhere; }
+@media(max-width:600px) { .barra-aprobar { flex-direction:column; align-items:stretch; } }
+
+/* Aviso de pendientes al inicio, solo en pantallas pequeñas. */
+.aviso-revision-movil { display:none; }
+@media(max-width:880px) {
+  .aviso-revision-movil { display:flex; align-items:center; gap:12px; width:100%; margin-bottom:14px; padding:14px; text-align:left; border:1px solid #e6cf9b; background:#fff8e6; border-radius:12px; }
+  .aviso-revision-movil > span:nth-child(2) { flex:1; min-width:0; }
+  .aviso-revision-movil small { display:block; }
+}
+
+/* Visor por imágenes para celulares sin visor PDF integrado. */
+.visor-imagenes img { display:block; width:100%; height:auto; border:1px solid var(--linea); border-radius:8px; background:white; }
+.visor-barra { flex-wrap:wrap; gap:8px; margin-bottom:8px; }
+.visor-barra .acciones { align-items:center; }
+
+/* Ley de Fitts: en pantallas táctiles todo control mide al menos 44 px. */
+@media (pointer: coarse) {
+  button, select, input:not([type="checkbox"]):not([type="radio"]), summary { min-height: 44px; }
+  .selector-vista button, .filtros-lote button, .ia-tabs button { min-height: 44px; padding-inline: 12px; }
+  input[type="checkbox"], input[type="radio"] { width: 22px; height: 22px; }
+}
+
+/* Mensajes con acción: qué pasó, qué sigue y cómo cerrarlo. */
+.aviso-accion { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.aviso-accion > span { flex: 1 1 260px; }
+.aviso-accion button { padding: 6px 12px; }
+.aviso-accion .cerrar-aviso { border: 0; background: transparent; font-size: 1.25rem; line-height: 1; padding: 4px 10px; color: var(--suave); }
+
+/* Progreso de la revisión: cuánto falta para terminar la bandeja. */
+.progreso-revision { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 6px 0 14px; font-size: 13px; color: var(--suave); }
+.progreso-revision progress { flex: 1 1 160px; max-width: 320px; height: 8px; accent-color: var(--verde); }
+
+/* Estados vacíos que proponen el siguiente paso. */
+.vacio-accion { display: grid; justify-items: center; gap: 10px; text-align: center; }
+.vacio-accion p { margin: 0; }
+.vacio-accion button { display: inline-flex; align-items: center; gap: 6px; }
+
+/* Panel de IA compacto: una línea por dato distinto de la ficha (ficha → sugerencia). */
+.ia-cabecera.ia-compacta { padding:10px 16px; gap:10px; }
+.ia-compacta .ia-emblema { width:30px; height:30px; border-radius:9px; }
+.ia-compacta .ia-emblema svg { width:16px; height:16px; }
+.ia-compacta h3 { font-size:15px; margin:0; }
+.ia-panel .ia-contenido { padding:14px 16px; }
+.ia-panel .ia-barra { gap:8px; }
+.ia-panel .ia-boton { padding:8px 14px; }
+.ia-resumen-linea { margin:14px 0 6px; font-size:14px; color:#2d4a3c; }
+.ia-resumen-linea span { color:#5f7a6b; font-weight:400; }
+.ia-todo-ok { margin:14px 0 4px; padding:10px 12px; border-radius:10px; background:#eef6f1; color:#2f6249; font-size:14px; }
+.ia-todo-ok > span { font-weight:700; margin-right:4px; }
+.ia-lista { list-style:none; margin:0; padding:0; border:1px solid #e1e9e4; border-radius:10px; overflow:hidden; }
+.ia-lista > li { display:flex; align-items:center; gap:8px; padding:8px 10px; border-top:1px solid #edf2ef; background:#fff; }
+.ia-lista > li:first-child { border-top:0; }
+.ia-lista > li.seleccionado { background:#f4f9f6; }
+.ia-fila { display:grid; grid-template-columns:auto 110px minmax(0,1fr) auto; align-items:center; gap:10px; margin:0; flex:1; min-width:0; cursor:pointer; font-size:14px; }
+.ia-fila input { width:18px; height:18px; margin:0; accent-color:#2c7855; }
+.ia-campo { font-weight:600; color:#35503f; font-size:13px; }
+.ia-cambio { min-width:0; overflow-wrap:anywhere; line-height:1.45; }
+.ia-cambio del { color:#8a958e; text-decoration-color:#c3ccc6; }
+.ia-cambio em { color:#9aa59e; font-style:normal; font-size:12px; }
+.ia-cambio ins { text-decoration:none; color:#1d4a35; font-weight:500; }
+.ia-flecha { color:#9db2a5; margin:0 6px; }
+.ia-lista .ia-verificacion { font-size:11px; }
+.ia-fuente { flex-shrink:0; border:0; background:transparent; color:#3f7559; font-size:12px; padding:4px 6px; text-decoration:underline; text-underline-offset:2px; }
+.ia-panel .ia-aplicar { padding-top:12px; gap:10px; }
+.ia-descartadas { margin:8px 0 0; font-size:12px; color:#8a958e; }
+.ia-panel .ia-pie { padding:6px 16px; }
+@media (max-width:700px) {
+  .ia-fila { grid-template-columns:auto minmax(0,1fr) auto; }
+  .ia-fila .ia-cambio { grid-column:2 / -1; }
+}
+.ubicacion-bloque .casilla { display:flex; align-items:center; gap:8px; margin-block:8px; font-weight:normal; }
+.ubicacion-bloque .casilla input { width:auto; }

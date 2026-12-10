@@ -32,8 +32,17 @@ def sugerencia_nombre(doc):
     cabecera = evidencia.get('tipo', {})
     if not titulo and all(evidencia.get(c, {}).get('pagina') == 1 for c in ('tipo','numero','anio')):
         titulo = {'linea':cabecera.get('linea',''), 'origen':'Encabezado literal de la primera página', 'metodo':'codigo_documental'}
-    if titulo.get('linea'):
+    # Si el OCR leyó mal parte del código (MDT/EM por MDT/GM) y se corrigió, el encabezado literal ya no sirve.
+    corregido = any(evidencia.get(c, {}).get('corregido_por_nombre') for c in ('numero', 'anio', 'siglas'))
+    # Un título sin número («PEDIDO DE SERVICIO N°» con el número en un recuadro) no identifica el documento.
+    sin_numero = bool(re.search(r'\bN\W{0,3}\s*$', (titulo.get('linea') or '').strip()))
+    # Anexos y pedidos del SIGA: el número es el de la solicitud o del pedido, no el del encabezado leído.
+    sin_numero = sin_numero or bool(evidencia.get('numero', {}).get('formulario'))
+    if titulo.get('linea') and not corregido and not sin_numero:
         literal = re.sub(r'\s+', ' ', titulo['linea']).strip()
+        # El lema del año («Año del Bicentenario…») a veces queda en la misma línea: se empieza en el tipo.
+        if ficha.get('tipo') and (inicio := re.search(re.escape(ficha['tipo'].split()[0][:5]), literal, re.I)):
+            literal = literal[inicio.start():]
         seguro = re.sub(r'[<>:"/\\|\x00-\x1f\x7f]', '-', literal)
         seguro = re.sub(r'[?*]', '', seguro).strip(' .-')[:236].rstrip(' .')
         return {'nombre':validar_nombre(seguro), 'titulo':literal, 'faltantes':[],

@@ -9,6 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+# Los navegadores envían Origin en cada escritura; el backend rechaza las que no lo traen.
+ORIGEN = {'Origin': 'http://127.0.0.1:5173'}
 BASE_PRUEBA = 'archivo_test_' + uuid4().hex[:12]
 BASE_RESTAURADA = BASE_PRUEBA + '_restore'
 TEMPORAL = tempfile.TemporaryDirectory(prefix='archivo_test_')
@@ -61,7 +63,7 @@ class GestionTest(unittest.TestCase):
                 cls.cuentas[rol] = uid
         cls.clientes = {}
         for rol in cls.cuentas:
-            cliente = TestClient(sistema.app)
+            cliente = TestClient(sistema.app, headers=ORIGEN)
             r = cliente.post('/api/auth/ingresar', json={'correo': rol+'@prueba.local','clave':'ClaveParaPrueba99'})
             assert r.status_code == 200, r.text
             cls.clientes[rol] = cliente
@@ -77,15 +79,18 @@ class GestionTest(unittest.TestCase):
         return self.clientes['admin'].post('/api/documentos/'+doc['id']+'/aprobar',json=ficha)
 
     def test_01_roles_y_usuarios(self):
-        with TestClient(sistema.app) as anonimo:
-            self.assertEqual(anonimo.post('/api/auth/registrar', json={'nombre':'No autorizado','correo':'no@prueba.local','clave':'ClaveDePrueba123'}).status_code,401)
+        with TestClient(sistema.app, headers=ORIGEN) as anonimo:
+            # El registro antiguo se eliminó: las cuentas solo se crean desde Administración.
+            self.assertEqual(anonimo.post('/api/auth/registrar', json={'nombre':'No autorizado','correo':'no@prueba.local','clave':'ClaveDePrueba123'}).status_code,405)
+            # Escritura sin Origin ni Referer (script o curl): rechazada.
+            self.assertEqual(TestClient(sistema.app).post('/api/auth/ingresar', json={'correo':'admin@prueba.local','clave':'x'}).status_code,403)
         for rol in ('consulta','registro','revisor'):
             self.assertEqual(self.clientes[rol].post('/api/gestion/usuarios',json={'nombre':'No autorizado','correo':'no@prueba.local','clave':'ClaveDePrueba123'}).status_code,403)
             self.assertEqual(self.clientes[rol].get('/api/gestion/auditoria').status_code,403)
         r = self.clientes['admin'].post('/api/gestion/usuarios',json={'nombre':'Trabajador','correo':'trabajador@prueba.local','clave':'ClaveDePrueba123','rol':'consulta'})
         self.assertEqual(r.status_code,201,r.text)
         uid = r.json()['id']
-        empleado = TestClient(sistema.app)
+        empleado = TestClient(sistema.app, headers=ORIGEN)
         self.assertEqual(empleado.post('/api/auth/ingresar',json={'correo':'trabajador@prueba.local','clave':'ClaveDePrueba123'}).status_code,200)
         r = self.clientes['admin'].patch('/api/gestion/usuarios/'+uid,json={'nombre':'Trabajador Editado','correo':'editado@prueba.local','rol':'consulta','activo':False})
         self.assertEqual(r.status_code,200,r.text)
@@ -113,14 +118,17 @@ class GestionTest(unittest.TestCase):
         self.assertEqual(self.clientes['consulta'].get('/api/gestion/usuarios').status_code,403)
         r = self.clientes['admin'].patch('/api/gestion/usuarios/'+self.cuentas['admin'],json={'rol':'consulta','activo':False})
         self.assertEqual(r.status_code,409)
-        r = self.clientes['admin'].post('/api/auth/registrar',json={'nombre':'Usuario Pendiente','correo':'nuevo@prueba.local','clave':'ClaveDePrueba123'})
+        for debil in ('12345678','1234567890','soloLetrasLargas','Tamburco2026'):
+            r = self.clientes['admin'].post('/api/gestion/usuarios',json={'nombre':'Usuario Pendiente','correo':'nuevo@prueba.local','clave':debil})
+            self.assertEqual(r.status_code,422,debil)
+        r = self.clientes['admin'].post('/api/gestion/usuarios',json={'nombre':'Usuario Pendiente','correo':'nuevo@prueba.local','clave':'ClaveDePrueba123'})
         self.assertEqual(r.status_code,201,r.text)
         nuevo = next(u for u in self.clientes['admin'].get('/api/gestion/usuarios').json() if u['correo']=='nuevo@prueba.local')
         r = self.clientes['admin'].patch('/api/gestion/usuarios/'+nuevo['id'],json={'rol':'registro','activo':True})
         self.assertEqual(r.status_code,200,r.text)
         r = self.clientes['admin'].post('/api/gestion/usuarios/'+nuevo['id']+'/clave',json={'clave':'ClaveNueva123'})
         self.assertEqual(r.status_code,200,r.text)
-        with TestClient(sistema.app) as c:
+        with TestClient(sistema.app, headers=ORIGEN) as c:
             self.assertEqual(c.post('/api/auth/ingresar',json={'correo':nuevo['correo'],'clave':'ClaveDePrueba123'}).status_code,401)
             self.assertEqual(c.post('/api/auth/ingresar',json={'correo':nuevo['correo'],'clave':'ClaveNueva123'}).status_code,200)
 
@@ -187,6 +195,28 @@ class GestionTest(unittest.TestCase):
         self.assertEqual(c.get(ruta).status_code,200)
         self.assertEqual(c.get(ruta).json()['estado'],'pendiente')
 
+    def test_03e_ubicacion_fisica_en_bloque(self):
+        c=self.clientes['admin']
+        for numero in ('701','702','703'):
+            doc=self.cargar('ubica-'+numero)
+            self.assertEqual(self.aprobar(doc,numero=numero).status_code,200)
+        base={'anio':2024,'tipo':'Carta','numero_desde':701,'numero_hasta':702,'ubicacion':'Estante 2, Caja 5'}
+        self.assertEqual(self.clientes['consulta'].post('/api/operaciones/ubicacion',json=base).status_code,403)
+        self.assertEqual(c.post('/api/operaciones/ubicacion',json={'ubicacion':'Estante 1'}).status_code,422)
+        self.assertEqual(c.post('/api/operaciones/ubicacion',json={**base,'numero_desde':9,'numero_hasta':1}).status_code,422)
+        # Vista previa: no cambia nada.
+        r=c.post('/api/operaciones/ubicacion',json=base);self.assertEqual(r.status_code,200,r.text)
+        self.assertEqual((r.json()['coinciden'],r.json()['cambiaran']),(2,2))
+        r=c.post('/api/operaciones/ubicacion',json={**base,'aplicar':True});self.assertEqual(r.json()['guardados'],2,r.text)
+        # Las que ya tienen otra ubicación no se reemplazan salvo que se pida.
+        r=c.post('/api/operaciones/ubicacion',json={**base,'numero_hasta':703,'ubicacion':'Estante 3','aplicar':True})
+        self.assertEqual((r.json()['guardados'],r.json()['ya_tenian_otra']),(1,2))
+        r=c.post('/api/operaciones/ubicacion',json={**base,'ubicacion':'Estante 3','solo_vacias':False,'aplicar':True})
+        self.assertEqual(r.json()['guardados'],2)
+        with conexion() as sql:
+            sql.execute("SELECT numero,JSON_UNQUOTE(JSON_EXTRACT(datos,'$.ficha.ubicacion_fisica')) u FROM documentos WHERE anio=2024 AND numero IN ('701','702','703') ORDER BY numero")
+            self.assertEqual([(f['numero'],f['u']) for f in sql.fetchall()],[('701','Estante 3'),('702','Estante 3'),('703','Estante 3')])
+
     def test_03d_expedientes_plazos_reportes(self):
         c=self.clientes['admin']
         datos={'codigo':'EXP-TEST-001','titulo':'Prueba de expediente','descripcion':'Trámite de mantenimiento','responsable_id':self.cuentas['registro'],'vence':'2020-01-01'}
@@ -209,7 +239,22 @@ class GestionTest(unittest.TestCase):
         self.assertFalse(any(a['id']==eid for a in c.get('/api/operaciones/alertas').json()['items']))
         self.assertEqual(c.delete(ruta+'/documentos/'+doc['id']).status_code,200)
         self.assertEqual(c.get('/api/operaciones/reporte?formato=csv').status_code,200)
+        cabecera=c.get('/api/operaciones/reporte?formato=csv').content.decode('utf-8-sig').splitlines()[0]
+        for columna in ('Fecha','Remitente','Destinatario','Ubicación física','Folios'):
+            self.assertIn(columna,cabecera)
+        # El periodo usa la fecha del documento: un rango sin documentos devuelve solo la cabecera.
+        r=c.get('/api/operaciones/reporte?formato=csv&desde=1901-01-01&hasta=1901-12-31')
+        self.assertEqual(r.status_code,200);self.assertEqual(len(r.content.decode('utf-8-sig').strip().splitlines()),1)
         r=c.get('/api/operaciones/reporte?formato=pdf');self.assertEqual(r.status_code,200,r.text[:100]);self.assertTrue(r.content.startswith(b'%PDF-'))
+        # Excel real (.xlsx): ZIP con XML bien formado y el encabezado en la primera fila.
+        import zipfile
+        from xml.etree import ElementTree
+        for clase in ('documentos','expedientes'):
+            r=c.get(f'/api/operaciones/reporte?formato=xlsx&clase={clase}');self.assertEqual(r.status_code,200,r.text[:100])
+            with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+                partes={n:ElementTree.fromstring(z.read(n)) for n in z.namelist()}
+            self.assertIn('xl/worksheets/sheet1.xml',partes)
+            self.assertIn('Tipo' if clase=='documentos' else 'Código',ElementTree.tostring(partes['xl/worksheets/sheet1.xml'],encoding='unicode'))
         self.assertEqual(self.clientes['consulta'].get('/api/operaciones/reporte').status_code,403)
         self.assertEqual(c.get('/api/operaciones/reporte?clase=expedientes&formato=csv&estado=concluido').status_code,200)
         self.assertEqual(c.get('/api/operaciones/reporte?desde=2026-12-01&hasta=2026-01-01').status_code,422)
@@ -229,6 +274,10 @@ class GestionTest(unittest.TestCase):
         with patch.object(sistema.repo,'preparar',side_effect=OperationalError(2003,'No disponible')):
             self.assertEqual(self.clientes['admin'].get('/api/sesion').status_code,503)
         self.assertEqual(self.clientes['admin'].get('/api/sesion').status_code,200)
+        # Código modificado después de arrancar: la pantalla avisa que hay que reiniciar el servidor.
+        self.assertFalse(self.clientes['admin'].get('/api/sesion').json()['reinicio_pendiente'])
+        with patch.object(sistema,'huella_codigo',return_value=sistema.HUELLA_AL_ARRANCAR+60):
+            self.assertTrue(self.clientes['admin'].get('/api/sesion').json()['reinicio_pendiente'])
 
     def test_03f_asunto_acuerdo_no_confundir_considerandos(self):
         from lectura import completar_desde_archivo
@@ -305,13 +354,26 @@ class GestionTest(unittest.TestCase):
     @unittest.skipUnless(tesseract_ejecutable(), 'Tesseract no está instalado')
     def test_16_ocr_escaneados_borrosos_y_girados(self):
         from fixture_escaneado import escaneado
-        for variante in ('normal','borroso','girado'):
+        for variante in ('normal','borroso','girado','invertido'):
             with self.subTest(variante=variante):
                 ficha,_,_,_=leer_pdf(escaneado(variante))
                 self.assertEqual(ficha.get('tipo'),'Carta')
                 self.assertEqual(ficha.get('numero'),'987')
                 self.assertEqual(ficha.get('anio'),2026)
                 self.assertEqual(ficha.get('asunto'),'SOLICITUD DE MANTENIMIENTO DE IMPRESORAS')
+
+    @unittest.skipUnless(tesseract_ejecutable(), 'Tesseract no está instalado')
+    def test_16b_dia_tapado_por_sello(self):
+        import pypdfium2
+        from PIL import Image, ImageDraw
+        from fixture_escaneado import escaneado
+        from lectura import fecha_por_zona
+        # El borde de un sello atraviesa el día de la fecha.
+        pagina=pypdfium2.PdfDocument(escaneado('normal'))[0].render(scale=150/72).to_pil()
+        d=ImageDraw.Draw(pagina); d.line((330,513,700,520),fill='black',width=4)
+        import io; salida=io.BytesIO(); pagina.save(salida,format='PDF',resolution=150)
+        documento=pypdfium2.PdfDocument(salida.getvalue())
+        self.assertEqual(fecha_por_zona(documento,0,tesseract_ejecutable())[0],'2026-11-27')
 
     def test_04_cola_persistente_duplicados_y_reintento(self):
         c = self.clientes['admin']
@@ -360,7 +422,7 @@ class GestionTest(unittest.TestCase):
 
     def test_04c_archivo_directo_numeros_equivalentes(self):
         c=self.clientes['admin']
-        ficha={'tipo':'Carta','numero':'000952','anio':2026,'siglas':'G.M-MDT','fecha':'2026-11-27','movimiento':'Emitido','asunto':'MANTENIMIENTO'}
+        ficha={'tipo':'Carta','numero':'000952','anio':2026,'siglas':'G.M-MDT','fecha':'2026-11-27','movimiento':'Emitido','asunto':'MANTENIMIENTO','destinatario':'CPC. PERSONA DE PRUEBA'}
         with patch.dict(os.environ,{'ARCHIVO_AUTOAPROBAR':'1'}), patch('app.leer_pdf',return_value=(ficha,{},['CARTA N° 000952-2026-G.M-MDT'],[])):
             r=c.post('/api/documentos',files={'archivo':('CARTA N° 952-2026-G.M-MDT.pdf',pdf('auto952'),'application/pdf')})
         self.assertEqual(r.status_code,200,r.text)
@@ -370,8 +432,13 @@ class GestionTest(unittest.TestCase):
         acuerdo={**ficha,'tipo':'Acuerdo','numero':'000953','siglas':'MDT/CM','movimiento':'','fecha':None}
         with patch.dict(os.environ,{'ARCHIVO_AUTOAPROBAR':'1'}), patch('app.leer_pdf',return_value=(acuerdo,{},['ACUERDO DE CONCEJO N° 000953-2026-MDT/CM'],[])):
             r=c.post('/api/documentos',files={'archivo':('ACUERDO DE CONSEJO N° 953-2026-MDT-CM.pdf',pdf('autoacuerdo953'),'application/pdf')})
+        # Sin fecha legible no se archiva solo: queda para que alguien la busque en el PDF.
+        self.assertEqual(r.json()['documento']['estado'],'pendiente',r.text)
+        self.assertIn('la fecha',r.json()['documento']['motivo_revision'])
+        con_fecha={**acuerdo,'numero':'000955','fecha':'2026-11-20'}
+        with patch.dict(os.environ,{'ARCHIVO_AUTOAPROBAR':'1'}), patch('app.leer_pdf',return_value=(con_fecha,{},['ACUERDO DE CONCEJO N° 000955-2026-MDT/CM'],[])):
+            r=c.post('/api/documentos',files={'archivo':('ACUERDO DE CONSEJO N° 955-2026-MDT-CM.pdf',pdf('autoacuerdo955'),'application/pdf')})
         self.assertEqual(r.json()['documento']['estado'],'aprobado',r.text)
-        self.assertEqual(r.json()['documento']['ficha']['fecha'],None)
         self.assertEqual(r.json()['documento']['carpeta'],['2026','Acuerdo','Recibidos'])
         # Un código realmente distinto no se trata como un cero de formato.
         with patch.dict(os.environ,{'ARCHIVO_AUTOAPROBAR':'1'}), patch('app.leer_pdf',return_value=({**ficha,'numero':'953'}, {}, ['CARTA N° 953-2026-G.M-MDT'], [])):
@@ -478,7 +545,8 @@ class GestionTest(unittest.TestCase):
         from pypdf import PdfReader
         imagen=Image.new('RGB',(1654,2339),'white')
         dibujo=ImageDraw.Draw(imagen)
-        fuente=ImageFont.truetype('C:/Windows/Fonts/arial.ttf',32)
+        from fixture_escaneado import fuente as cargar_fuente
+        fuente=cargar_fuente(32)
         lineas=[(100,'MUNICIPALIDAD DISTRITAL DE TAMBURCO'),
                 (170,'Tamburco, 31 de enero del 2024'),
                 (260,'CARTA N° 027-2024-G.M-MDT'),
@@ -530,8 +598,9 @@ class GestionTest(unittest.TestCase):
     def test_12_titulo_ocr_de_articulo_sin_codigo(self):
         from PIL import Image,ImageDraw,ImageFont
         imagen=Image.new('RGB',(1654,2339),'white'); dibujo=ImageDraw.Draw(imagen)
-        grande=ImageFont.truetype('C:/Windows/Fonts/arialbd.ttf',46)
-        chica=ImageFont.truetype('C:/Windows/Fonts/arial.ttf',24)
+        from fixture_escaneado import fuente as cargar_fuente
+        grande=cargar_fuente(46,negrita=True)
+        chica=cargar_fuente(24)
         dibujo.text((100,60),'Journal of Research',font=chica,fill='black')
         dibujo.text((100,180),'Can a Natural Image-Based Foundation Model',font=grande,fill='black')
         dibujo.text((100,240),'Outperform a Retina-Specific Model?',font=grande,fill='black')
@@ -601,8 +670,556 @@ class GestionTest(unittest.TestCase):
         self.assertEqual(r.status_code,200,r.text)
         self.assertEqual(r.json()['afirmaciones'][0]['documento_id'],fuente['id'])
         self.assertEqual(r.json()['afirmaciones'][0]['pagina'],7)
-        with TestClient(sistema.app) as anonimo:
+        with TestClient(sistema.app, headers=ORIGEN) as anonimo:
             self.assertEqual(anonimo.get('/api/ia/estado').status_code,401)
+
+    def test_17_busqueda_indexada_fulltext(self):
+        import hashlib
+        from busqueda import consulta_booleana, palabras
+        repo=sistema.repo
+        for i,texto in enumerate(('Se aprueba el mantenimiento preventivo de las impresoras municipales.',
+                                  'Informe sobre limpieza de canales de regadío.')):
+            contenido=pdf('fulltext-'+str(i));clave=hashlib.sha256(contenido).hexdigest()
+            repo.crear({'id':clave,'estado':'aprobado','original':f'ft{i}.pdf','nombre':f'INFORME N° 70{i}-2025.pdf','origen':f'ft{i}.pdf',
+                'ficha':{'tipo':'Informe','numero':f'070{i}','anio':2025,'movimiento':'Recibido','asunto':'Documento indexado','siglas':'GM'},
+                'paginas':[texto],'evidencia':{},'avisos':[],'creado_por':self.cuentas['admin'],'creado':sistema.ahora(),
+                'aprobado':sistema.ahora(),'carpeta':['2025','Informe','Recibidos']},contenido)
+        with conexion() as sql:
+            sql.execute("SELECT COUNT(*) n FROM documentos WHERE texto_busqueda LIKE '%%impresoras%%'")
+            self.assertEqual(sql.fetchone()['n'],1)
+            sql.execute("SHOW INDEX FROM documentos WHERE Key_name='idx_documentos_texto'")
+            self.assertEqual(sql.fetchone()['Index_type'],'FULLTEXT')
+        c=self.clientes['consulta']
+        for consulta,esperados in (('impresoras',1),('IMPRESORA',1),('regadio',1),('mantenim preventivo',1),('impresoras canales',0)):
+            r=c.get('/api/documentos',params={'q':consulta,'pagina':1,'limite':10,'anio':2025})
+            self.assertEqual(r.status_code,200,r.text)
+            self.assertEqual(r.json()['total'],esperados,consulta)
+        r=c.get('/api/documentos',params={'q':'701-2025','pagina':1,'limite':10})
+        self.assertEqual([d['ficha']['numero'] for d in r.json()['items']],['0701'])
+        self.assertEqual(consulta_booleana(palabras('de la ab impresoras 054 2025')),'+2025 +impresoras*')
+        self.assertIsNone(consulta_booleana(palabras('de la ab')))
+        # Una fila importada sin texto indexado sigue apareciendo y se completa al iniciar.
+        with conexion() as sql:
+            sql.execute("UPDATE documentos SET texto_busqueda=NULL WHERE nombre='INFORME N° 701-2025.pdf'")
+        self.assertEqual(c.get('/api/documentos',params={'q':'regadio','pagina':1,'limite':10}).json()['total'],1)
+        with conexion() as sql:
+            from busqueda import completar_textos
+            self.assertEqual(completar_textos(sql),1)
+
+    def test_18_bloqueo_por_cuenta_no_por_red(self):
+        with TestClient(sistema.app, headers=ORIGEN) as atacante:
+            for _ in range(10):
+                self.assertEqual(atacante.post('/api/auth/ingresar',json={'correo':'revisor@prueba.local','clave':'Incorrecta123'}).status_code,401)
+            self.assertEqual(atacante.post('/api/auth/ingresar',json={'correo':'revisor@prueba.local','clave':'Incorrecta123'}).status_code,429)
+        with TestClient(sistema.app, headers=ORIGEN) as legitimo:
+            # Mismo equipo/IP, otra cuenta: puede entrar.
+            self.assertEqual(legitimo.post('/api/auth/ingresar',json={'correo':'registro@prueba.local','clave':'ClaveParaPrueba99'}).status_code,200)
+        with conexion() as sql:
+            sql.execute('DELETE FROM intentos_acceso')
+            sql.execute("SELECT direccion_ip FROM auditoria WHERE accion='inicio_sesion' ORDER BY id DESC LIMIT 1")
+            self.assertTrue(sql.fetchone()['direccion_ip'])
+
+    def test_19_fechas_tipos_y_permisos(self):
+        from datetime import date
+        doc=self.cargar('fechas-imposibles')
+        maximo=date.today().year+1
+        self.assertEqual(self.aprobar(doc,anio=2099,fecha=None).status_code,422)
+        self.assertEqual(self.aprobar(doc,anio=2024,fecha='2099-01-01').status_code,422)
+        self.assertEqual(self.clientes['admin'].post('/api/anios',json={'anio':maximo+1}).status_code,422)
+        self.assertEqual(self.clientes['registro'].post('/api/anios',json={'anio':2020}).status_code,403)
+        sesion=self.clientes['consulta'].get('/api/sesion').json()
+        self.assertIn('Resolución',sesion['tipos']); self.assertNotIn('Resolucion',sesion['tipos']); self.assertNotIn('Otros',sesion['tipos'])
+        self.assertEqual(sesion['anio_maximo'],maximo)
+        r=self.aprobar(doc,tipo='resolucion',numero='321',fecha=None,nombre_documento='Resolución 321.pdf')
+        self.assertEqual(r.status_code,422,r.text)
+        self.assertIn('Falta la fecha',r.json()['detail'])
+        r=self.aprobar(doc,tipo='resolucion',numero='321',fecha=None,nombre_documento='Resolución 321.pdf',confirmar_incompleta=True)
+        self.assertEqual(r.status_code,200,r.text)
+        self.assertEqual(r.json()['ficha']['tipo'],'Resolución')
+        otro=self.cargar('tipo-invalido')
+        self.assertEqual(self.aprobar(otro,tipo='Inventado',fecha=None).status_code,422)
+        with conexion() as sql:
+            sql.execute("SELECT nombre FROM tipos_documentales WHERE activo=1")
+            activos={f['nombre'] for f in sql.fetchall()}
+        self.assertNotIn('Otros',activos); self.assertIn('Otro',activos)
+
+    def test_20_pdf_faltante_y_paginas_como_imagen(self):
+        doc=self.cargar('pdf-faltante')
+        c=self.clientes['admin']
+        r=c.get('/api/documentos/'+doc['id']+'/paginas/1')
+        self.assertEqual(r.status_code,200,r.text)
+        self.assertEqual(r.headers['content-type'],'image/png'); self.assertEqual(r.headers['x-total-paginas'],'1')
+        self.assertEqual(c.get('/api/documentos/'+doc['id']+'/paginas/2').status_code,404)
+        ruta=sistema.repo.pdf_local/doc['id']; original=ruta.read_bytes(); ruta.unlink()
+        try:
+            r=c.get('/api/documentos/'+doc['id']+'/pdf')
+            self.assertEqual(r.status_code,410)
+            self.assertIn('no se encuentra en el servidor',r.json()['detail'])
+            self.assertIn('content-security-policy',r.headers)
+        finally:
+            ruta.write_bytes(original)
+
+    def test_21_pdf_que_interrumpe_no_se_reintenta_sin_fin(self):
+        from cargas import MAX_INTERRUPCIONES
+        c=self.clientes['admin']
+        lote=c.post('/api/lotes',json={'nombre':'Interrupciones'}).json()['id']
+        r=c.post(f'/api/lotes/{lote}/archivos',files={'archivo':('cae.pdf',pdf('interrumpe'),'application/pdf')})
+        archivo=r.json()['id']
+        c.post(f'/api/lotes/{lote}/iniciar')
+        with conexion() as sql:
+            sql.execute("UPDATE carga_archivos SET estado='fallido' WHERE estado IN ('pendiente','procesando') AND id<>%s",(archivo,))
+            sql.execute("UPDATE carga_archivos SET estado='procesando',interrupciones=%s WHERE id=%s",(MAX_INTERRUPCIONES-1,archivo))
+        procesador=lambda **_: self.fail('No debe volver a procesar un PDF que interrumpe el servidor')
+        procesar_uno(procesador)
+        detalle=c.get(f'/api/lotes/{lote}').json()
+        self.assertEqual(detalle['archivos'][0]['estado'],'fallido')
+        self.assertIn('interrumpió',detalle['archivos'][0]['error'])
+
+    def test_22_respaldo_cifrado_y_rotacion(self):
+        from respaldos import rotar_respaldos, respaldos_existentes, directorio_respaldos
+        with patch.dict(os.environ,{'ARCHIVO_RESPALDO_CLAVE':'frase-de-prueba-larga'}):
+            archivo=crear_respaldo()
+            self.assertTrue(archivo.name.endswith('.zip.cifrado'))
+            self.assertNotIn(b'pbkdf2_sha256',archivo.read_bytes())
+            _,datos=verificar_respaldo(archivo)
+            self.assertGreater(len(datos['documentos']),0)
+        with self.assertRaises(ValueError):
+            verificar_respaldo(archivo,frase='otra-clave-cualquiera')
+        listado=self.clientes['admin'].get('/api/gestion/respaldos').json()
+        self.assertIn(archivo.name,[r['nombre'] for r in listado['items']])
+        self.assertIn('mismo_disco',listado)
+        for i in range(3):
+            (directorio_respaldos()/f'archivo-2000010{i+1}-000000-0000000{i}.zip').write_bytes(b'viejo')
+        rotar_respaldos(2)
+        self.assertEqual(len(respaldos_existentes()),2)
+        self.assertIn(archivo.name,[p.name for p in respaldos_existentes()])
+
+    def test_24_fecha_con_setiembre_y_abreviaturas(self):
+        from lectura import fecha_documental
+        self.assertEqual(fecha_documental('Tamburco, 27 de setiembre del 2024'),'2024-09-27')
+        self.assertEqual(fecha_documental('Tamburco, 3 de Dic. del 2025'),'2025-12-03')
+        self.assertEqual(fecha_documental('Tamburco, 27/09/2024'),'2024-09-27')
+        with self.assertRaises(ValueError): fecha_documental('Tamburco, 31 de setiembre del 2024')
+        ficha,_=sugerir(['CARTA N° 383-2024-G.M-MDT\nTamburco, 27 de setiembre del 2024\nASUNTO: CERTIFICACIÓN DE CRÉDITO PRESUPUESTAL'])
+        self.assertEqual(ficha.get('fecha'),'2024-09-27')
+
+    def test_25_fecha_con_errores_de_ocr(self):
+        from lectura import fecha_documental
+        self.assertEqual(fecha_documental('Tamburco, 09 de Mavo del 2024'),'2024-05-09')
+        self.assertEqual(fecha_documental('..Vamburco, 31 de Julio del 2024'),'2024-07-31')
+        casos = [
+            ('Año del Bicentenario\n..Vamburco, 31 de Julio del 2024\nCARTA N*278-2924-S.M-MDT\nSEÑOR(A):\nX', '2024-07-31'),
+            ('SEDE ABANCAY\nTamburco, 05 de Marzó:\nSS | CARTA N* 084-2024-GM-MDT | x\nSEÑOR: X', '2024-03-05'),
+            ('Tamb , 31 de Mayo del 2024\nCARTA N° 181-2024-G.M-MDT\nSEÑOR: X', '2024-05-31'),
+            # Fechas citadas (referencias) no son la fecha de emisión; sin día no se inventa.
+            ('CARTA N° 120-2024-GM/MDT\nREF: Oficio de fecha 11 de septiembre del 2023\nSEÑOR: X', None),
+            ('Febrero del 2024\nCARTA N*043-2024-G.M-MDT.\nSEÑOR(A):\nX', None),
+        ]
+        for texto, esperada in casos:
+            self.assertEqual(sugerir([texto])[0].get('fecha'), esperada, texto)
+
+    def test_26_numero_ocr_confundido_usa_nombre_del_pdf(self):
+        from lectura import digitos_confundibles
+        self.assertTrue(digitos_confundibles('438','488'))
+        self.assertFalse(digitos_confundibles('438','412'))
+        ficha,evidencia=sugerir(['CARTA N? 438-2024-G.M-MDT.\nSEÑOR:\nX'])
+        completar_desde_archivo(ficha,evidencia,'CARTA N° 488-2024-G.M-MDT.pdf','CARTAS EMITIDAS/CARTA N° 488-2024-G.M-MDT.pdf',['CARTA N? 438-2024-G.M-MDT.'])
+        self.assertEqual(ficha['numero'],'488')
+        self.assertFalse(evidencia['numero'].get('requiere_revision'))
+        # Un número realmente distinto no se reemplaza: queda para revisión.
+        ficha,evidencia=sugerir(['CARTA N° 412-2024-G.M-MDT.'])
+        completar_desde_archivo(ficha,evidencia,'CARTA N° 488-2024-G.M-MDT.pdf','x/CARTA N° 488-2024-G.M-MDT.pdf',['CARTA N° 412-2024-G.M-MDT.'])
+        self.assertEqual(ficha['numero'],'412')
+        self.assertTrue(evidencia['numero'].get('requiere_revision'))
+
+    def test_27_asunto_limpio_y_carta_anulada(self):
+        from lectura import _limpiar_asunto
+        self.assertEqual(_limpiar_asunto('CONVOCA A REUNIÓN VIRTUAL TO -'),'CONVOCA A REUNIÓN VIRTUAL')
+        self.assertEqual(_limpiar_asunto('REMITIR INFORME N*26208-2024'),'REMITIR INFORME N° 26208-2024')
+        ficha,_=sugerir(['CARTA N? 330-2024-GM-MDT\nSEÑOR:\nNO SE EMITIO — ERROR DE DIGITACIÓN\nSin otro'])
+        self.assertEqual(ficha.get('asunto'),'NO SE EMITIO — ERROR DE DIGITACIÓN')
+
+    def test_28_anio_siglas_y_destinatario_con_ruido_ocr(self):
+        t='CARTA N*278-2924-S.M-MDT\nSEÑOR(A): Fins,\nCPC. EVELIA MORA SIERRA as yo\nJEFE DE LA DIRECCIÓN DE PLANEAMIENTO Y PRESUPUESTO —\nPresente.-'
+        ficha,evidencia=sugerir([t])
+        completar_desde_archivo(ficha,evidencia,'CARTA N° 278-2024-G.M-MDT.pdf','CARTAS EMITIDAS/CARTA N° 278-2024-G.M-MDT.pdf',[t])
+        self.assertEqual(ficha['anio'],2024)
+        self.assertEqual(ficha['siglas'],'G.M-MDT')
+        self.assertEqual(ficha['destinatario'],'CPC. EVELIA MORA SIERRA · JEFE DE LA DIRECCIÓN DE PLANEAMIENTO Y PRESUPUESTO')
+
+    def test_31_lote_inclinado_reverso_y_motivos_claros(self):
+        from PIL import Image, ImageDraw
+        from lectura import angulo_inclinacion, completar_desde_archivo, sugerir
+        hoja = Image.new('L', (900, 1100), 255)
+        dibujo = ImageDraw.Draw(hoja)
+        for fila in range(80, 1000, 40):
+            dibujo.rectangle((90, fila, 800, fila + 12), fill=0)
+        self.assertAlmostEqual(angulo_inclinacion(hoja.rotate(-12, expand=True, fillcolor=255)), 12, delta=1)
+        self.assertEqual(angulo_inclinacion(hoja), 0)
+        # Primera página sin texto (reverso con sellos): el documento empieza en la segunda.
+        ficha, evidencia = sugerir(['', 'CARTA MÚLTIPLE N* 017 - 2024 - MDT/GM\n\nASUNTO: CONVOCA A REUNIÓN'])
+        self.assertEqual((ficha['numero'], ficha['asunto'], evidencia['numero']['pagina']), ('017', 'CONVOCA A REUNIÓN', 2))
+        # Lecturas variables pero iguales al nombre del PDF: número confirmado y siglas limpias.
+        ficha, evidencia = completar_desde_archivo(
+            {'tipo': 'Carta múltiple', 'numero': '038', 'anio': 2024, 'siglas': 'MDT/ GM.'},
+            {'numero': {'validacion': 'sin_consenso', 'requiere_revision': True}},
+            'CARTAS MULTIPLES N° 038-2024-MDT-GM.pdf', 'CARTAS MULTIPLES/CARTAS MULTIPLES N° 038-2024-MDT-GM.pdf')
+        self.assertNotIn('requiere_revision', evidencia['numero'])
+        self.assertEqual((ficha['siglas'], ficha['movimiento']), ('MDT/GM', 'Emitido'))
+        doc = {'original': 'CARTAS MULTIPLES N° 055-2024-MDT-GM.pdf', 'origen': 'CARTAS MULTIPLES N° 055-2024-MDT-GM.pdf',
+               'ficha': {'tipo': 'Carta múltiple', 'numero': '054', 'anio': 2024, 'siglas': 'MDT-GM'}}
+        self.assertIn('El PDF dice N° 054, pero el archivo se llama N° 055', sistema.motivo_numero(doc))
+        try:
+            sistema.Ficha.model_validate({'tipo': 'Carta', 'numero': '1', 'anio': 2024, 'movimiento': 'Emitido'})
+        except sistema.ValidationError as error:
+            self.assertEqual(sistema.motivo_validacion(error), 'Falta el asunto (no se pudo leer en el PDF).')
+
+    def test_32_archivo_mal_nombrado_no_cambia_el_numero_impreso(self):
+        from lectura import completar_desde_archivo
+        base = {'tipo': 'Carta múltiple', 'anio': 2024, 'siglas': 'MDT/GM'}
+        # El PDF dice 051 y el archivo se llama 052: vale lo impreso y se pide revisión.
+        for leido, archivo, validacion in (('051', '052', 'sin_consenso'), ('050', '051', None), ('045', '046', None)):
+            evidencia = {'numero': {'validacion': validacion}} if validacion else {}
+            ficha, evidencia = completar_desde_archivo({**base, 'numero': leido}, evidencia,
+                                                       f'CARTAS MULTIPLES N° {archivo}-2024-MDT-GM.pdf', 'CARTAS MULTIPLES/x.pdf')
+            self.assertEqual(ficha['numero'], leido)
+            self.assertTrue(evidencia['numero']['requiere_revision'])
+        # 3 ↔ 8 sigue siendo un error típico del OCR: vale el nombre del archivo.
+        ficha, evidencia = completar_desde_archivo({'tipo': 'Carta', 'numero': '438', 'anio': 2024, 'siglas': 'G.M-MDT'}, {},
+                                                   'CARTA N° 488-2024-G.M-MDT.pdf', 'CARTA N° 488-2024-G.M-MDT.pdf')
+        self.assertEqual(ficha['numero'], '488')
+
+    def test_33_ordenes_y_anexos_del_siga(self):
+        from lectura import completar_desde_archivo
+        orden = ('Sistema Integrado de Gestión Administrativa\nMódulo de Logística\n'
+                 'Versión 24.01.00.U1.MCMN ORDEN DE SERVICIO N* | 0000272\n(Dia [mes [Año )\n'
+                 'UNIDAD EJECUTORA : 009 MUNICIPALIDAD DISTRITAL DE TAMBURCO [30 | 04 | 2024\n'
+                 'Señor(es): CHECCLLO LOPEZ ELIANA N* Cuadro Adquisic: 000136\n'
+                 'Concepto: SERVICIO DE AUXILIAR ADMINISTRATIVO DE GERENCIA MUNICIPAL\n\n'
+                 'SE ADJUNTA: CARTA N* 052-2023-G.M-MDT.\n')
+        ficha, evidencia = completar_desde_archivo({}, {}, 'ORDEN DE SERVICIO N° 00272.pdf',
+                                                   'CONTRATOS EMITIDOS/ORDEN DE SERVICIO/ORDEN DE SERVICIO N° 00272.pdf', [orden])
+        self.assertEqual((ficha['tipo'], ficha['numero'], ficha['anio'], ficha['fecha'], ficha['movimiento']),
+                         ('Orden de servicio', '0272', 2024, '2024-04-30', 'Emitido'))
+        self.assertEqual(ficha['asunto'], 'SERVICIO DE AUXILIAR ADMINISTRATIVO DE GERENCIA MUNICIPAL')
+        self.assertEqual(ficha['destinatario'], 'CHECCLLO LOPEZ ELIANA')
+        # Sin fecha legible: el año citado en un código ajeno (052-2023) no cuenta; sí «AÑO 2024».
+        sin_fecha = orden.replace('[30 | 04 | 2024', '[ | | ').replace('Concepto:', 'Concepto: PLAZO HASTA EL PRESENTE AÑO 2024.\nX')
+        ficha, _ = completar_desde_archivo({}, {}, 'ORDEN DE SERVICIO N° 0272.pdf', 'ORDEN DE SERVICIO/ORDEN DE SERVICIO N° 0272.pdf', [sin_fecha])
+        self.assertEqual(ficha['anio'], 2024)
+        self.assertNotIn('fecha', ficha)
+        # Sin ningún año en el texto: vale la casilla «Año» leída aparte por leer_pdf.
+        solo_casilla = orden.replace('[30 | 04 | 2024', '[ | | ') + '\nCasilla Año de la orden: 2024'
+        ficha, evidencia = completar_desde_archivo({}, {}, 'ORDEN DE SERVICIO N° 0807.pdf', 'ORDEN DE SERVICIO/ORDEN DE SERVICIO N° 0807.pdf', [solo_casilla])
+        self.assertEqual(ficha['anio'], 2024)
+        self.assertIn('leída aparte', evidencia['anio']['origen'])
+        # Con día, mes y año confirmados en las casillas, se llena la fecha completa.
+        casillas = solo_casilla + '\nCasillas Fecha de la orden: 07/03/2024'
+        ficha, _ = completar_desde_archivo({}, {}, 'ORDEN DE SERVICIO N° 0129.pdf', 'ORDEN DE SERVICIO/ORDEN DE SERVICIO N° 0129.pdf', [casillas])
+        self.assertEqual((ficha['fecha'], ficha['anio']), ('2024-03-07', 2024))
+        # Anexo 05: el «05» del nombre es el del formato; el número es el de la solicitud.
+        anexo = ('Sistema Integrado de Gestión Administrativa\nMódulo de Logística\n'
+                 'ANEXO N* 05: SOLICITUD DE MODIFICACIÓN DEL CUADRO MULTIANUAL DE NECESIDADES N* 0000000333 Página: 1 de 1\n'
+                 'Fecha de Solicitud: 14/05/2024\n'
+                 '701000020005 SERVICIO DE ELABORACIÓN DE JINGLE (SPOT PUBLICITARIO) Servicio 0.00 0.00 0.00 4,500.00\n')
+        ficha, evidencia = completar_desde_archivo({}, {}, 'ANEXO N° 05-1.pdf', 'X/ANEXO 5/ANEXO N° 05-1.pdf', [anexo])
+        self.assertEqual((ficha['tipo'], ficha['numero'], ficha['anio'], ficha['fecha']), ('Anexo', '0333', 2024, '2024-05-14'))
+        self.assertTrue(evidencia['numero']['formulario'])
+        self.assertNotIn('requiere_revision', evidencia['numero'])
+        self.assertIn('JINGLE', ficha['asunto'])
+
+    def test_30_tipo_y_anio_desde_la_carpeta(self):
+        from lectura import completar_desde_archivo, tipo_desde_carpeta
+        ficha, evidencia = completar_desde_archivo({'fecha': '2074-12-12'}, {}, 'CARTAS MULTIPLES N° 054-2024-MDT-GM.pdf',
+                                                   'CARTAS MULTIPLES/CARTAS MULTIPLES N° 054-2024-MDT-GM.pdf')
+        self.assertEqual((ficha['tipo'], ficha['numero'], ficha['anio'], ficha['fecha']), ('Carta múltiple', '054', 2024, '2024-12-12'))
+        # «03 de Junio del 2774»: año imposible leído por el OCR; vale el del código (2024).
+        ficha, evidencia = completar_desde_archivo({'tipo': 'Conformidad de servicio', 'numero': '049', 'anio': 2024, 'fecha': '2774-06-03'}, {},
+                                                   'CONFORMIDAD DE SERVICIO N° 049-2024-MDT-GM.pdf', 'CONFORMIDAD DE SERVICIO/x.pdf')
+        self.assertEqual(ficha['fecha'], '2024-06-03')
+        self.assertIn('2774', evidencia['fecha']['origen'])
+        # Una fecha posible de otro año (2002) no se cambia sola: queda para revisar.
+        ficha, _ = completar_desde_archivo({'tipo': 'Conformidad de servicio', 'numero': '048', 'anio': 2024, 'fecha': '2002-05-29'}, {},
+                                           'CONFORMIDAD DE SERVICIO N° 048-2024-MDT-GM.pdf', 'CONFORMIDAD DE SERVICIO/x.pdf')
+        self.assertEqual(ficha['fecha'], '2002-05-29')
+        self.assertEqual(tipo_desde_carpeta('INFORMES TECNICOS N° 12-2023-MDT.pdf', '2023/INFORMES TECNICOS EMITIDOS/INFORMES TECNICOS N° 12-2023-MDT.pdf')[:3],
+                         ('Informe técnico', '12', 2023))
+        self.assertEqual(tipo_desde_carpeta('ORDENANZA MUNICIPAL N° 3-2022-MDT.pdf', 'ORDENANZAS/ORDENANZA MUNICIPAL N° 3-2022-MDT.pdf')[0], 'Ordenanza')
+        # Un PDF que no se llama como su carpeta no toma el nombre de la carpeta.
+        self.assertIsNone(tipo_desde_carpeta('escaneo 3-2022.pdf', 'VARIOS/escaneo 3-2022.pdf'))
+
+    def test_29_limpieza_y_unificacion_de_personas(self):
+        from lectura import limpiar_persona
+        from corregir_aprobados import Canonico
+        self.assertEqual(limpiar_persona('CPC. EVELIA MORA SIERRA 19 JUN 2024'),'CPC. EVELIA MORA SIERRA')
+        self.assertEqual(limpiar_persona('ING. HORACIO DAVILA ZAMALLOA'),'ING. HORACIO DAVILA ZAMALLOA')
+        self.assertEqual(limpiar_persona('HIDROCONSULTING INGENIEROS ASOCIADOS S.R.L.'),'HIDROCONSULTING INGENIEROS ASOCIADOS S.R.L.')
+        self.assertEqual(limpiar_persona('“Año del Bicentenario, de la consolidación'),'')
+        self.assertEqual(limpiar_persona('RECIBIDO'),'')
+        canon=Canonico(['CPCC. Fidencio Choque Durand']*10+['CPCC. Fidencio Ch','CPCC. Fidencio Choqué Durand',
+                       'REGIDOR DE LA MUNICIPALIDAD']*1+['REGIDORA DE LA MUNICIPALIDAD']*5+['REGIDOR DE LA MUNICIPALIDAD']*2+['LIC. SUSSY TORRES RAMOS']+['SUSSY TORRES RAMOS']*4)
+        self.assertEqual(canon('CPCC. Fidencio Ch'),'CPCC. Fidencio Choque Durand')
+        self.assertEqual(canon('CPCC. Fidencio Choqué Durand'),'CPCC. Fidencio Choque Durand')
+        self.assertEqual(canon('REGIDOR DE LA MUNICIPALIDAD'),'REGIDOR DE LA MUNICIPALIDAD')
+        self.assertEqual(canon('LIC. SUSSY TORRES RAMOS'),'LIC. SUSSY TORRES RAMOS')
+
+    def test_29e_carta_multiple_con_todos_los_destinatarios(self):
+        from lectura import extraer_intervinientes
+        from personas import normalizar_personas
+        texto=('CARTA MÚLTIPLE N° 043-2024-MDT/GM\nA : E.P.E WILBERT KEVIN CHÁVEZ SAAVEDRA\n'
+               'REGIDOR 1 DE LA MUNICIPALIDAD DISTRITAL DE TAMBURCO\nLIC. NATALY HUARACA VILLARROEL\n'
+               'en REGIDOR 2 DE LA MUNICIPALIDAD DISTRITAL DE TAMBUREO\nCPC. EVELIA MORA SIERRA\n'
+               'DIRECTORA DE PLANIFICACIÓN Y PRESUPUESTO.\n= ASUNTO : REMITE INFORME\n'
+               'Por medio del presente me dirijo a ustedes, para saludarlos cordialmente y a la vez')
+        ficha,evidencia={},{}
+        extraer_intervinientes(texto,ficha,evidencia)
+        self.assertEqual(normalizar_personas(ficha['destinatario']).split('; '),
+            ['WILBERT KEVIN CHÁVEZ SAAVEDRA · REGIDOR 1 DE LA MUNICIPALIDAD DISTRITAL DE TAMBURCO',
+             'LIC. NATALY HUARACA VILLARROEL · REGIDOR 2 DE LA MUNICIPALIDAD DISTRITAL DE TAMBURCO',
+             'CPC. EVELIA MORA SIERRA · DIRECTORA DE PLANIFICACIÓN Y PRESUPUESTO.'])
+        # Una carta a una sola persona, con razón social y dirección debajo, no se vuelve lista.
+        ficha={}
+        extraer_intervinientes('A : SUSSY TORRES RAMOS\nREPRESENTANTE LEGAL\nHIDROCONSULTING INGENIEROS ASOCIADOS S.R.L.\n'
+                               'MZA. F Lote 15 - Urb. Jose Ortiz Vergara\nASUNTO : REMITE',ficha,{})
+        self.assertNotIn('; ',ficha['destinatario'])
+
+    def test_29d_pedido_del_siga_con_numero_en_recuadro(self):
+        from nombres import sugerencia_nombre
+        pagina=('Sistema Integrado de Gestión Administrativa Fecha : 12/08/2024\r\nMódulo de Logística\r\n\r\n'
+                'PEDIDO DE SERVICIO N?\r\n\r\nUNIDAD EJECUTORA : 009 MUNICIPALIDAD DISTRITAL DE TAMBURCO\r\n'
+                'Dirección Solicitante : GERENCIA MUNICIPAL\r\nFecha : 09/08/2024\r\n'
+                'Motivo - REQUERIMIENTO DE SERVICIOS DE PERSONAL COMO RESPONSABLE DE GESTION DE RIESGOS Y\r\n\r\n'
+                '* DEFENSA CIVIL DE LA MDT\r\n\r\nCódigo Descripción\r\nRecuadro Número del documento: 000509')
+        ficha,evidencia={},{'titulo_documento':{'linea':'PEDIDO DE SERVICIO N?','pagina':1}}
+        completar_desde_archivo(ficha,evidencia,'ANEXO N° 05-13.pdf','CONTRATOS/ANEXO 5/ANEXO N° 05-13.pdf',[pagina])
+        # El «05» del nombre es el N° del anexo; el número del documento es el del pedido (recuadro).
+        self.assertEqual(ficha['numero'],'0509')
+        self.assertTrue(evidencia['numero']['formulario'])
+        self.assertEqual(ficha['remitente'],'Gerencia Municipal - Municipalidad Distrital de Tamburco')
+        self.assertTrue(ficha['asunto'].startswith('Pedido de servicio N° 509: REQUERIMIENTO'),ficha['asunto'])
+        self.assertTrue(ficha['asunto'].endswith('Y DEFENSA CIVIL DE LA MDT'),ficha['asunto'])
+        self.assertEqual(sugerencia_nombre({'ficha':ficha,'evidencia':evidencia})['nombre'],'ANEXO N° 0509-2024.pdf')
+        # Una orden cita su pedido («SE ADJUNTA: - PEDIDO DE SERVICIO N* 582»): ese no es el número de la orden.
+        orden=('Sistema Integrado de Gestión Administrativa\r\nVersión 24.02.01 ORDEN DE SERVICIO N?2 0000631\r\n'
+               'Concepto: SERVICIO DE AUXILIAR ADMINISTRATIVO\r\nSE ADJUNTA:\r\n- PEDIDO DE SERVICIO N* 0582\r\n')
+        ficha,evidencia={},{}
+        completar_desde_archivo(ficha,evidencia,'ORDEN DE SERVICIO N° 0631.pdf','ORDEN DE SERVICIO/ORDEN DE SERVICIO N° 0631.pdf',[orden])
+        self.assertEqual(ficha['numero'],'0631')
+
+    def test_29c_siglas_confundidas_con_el_nombre_del_pdf(self):
+        from lectura import siglas_confundidas
+        for leidas in ('G.M-IMDT.','G-M-MDT.','GM-MIDT.','G.Mi-MDT.','G.M-MDI.','G.iVi','S.M-MDT'):
+            self.assertTrue(siglas_confundidas(leidas,'G.M-MDT'),leidas)
+        self.assertTrue(siglas_confundidas('MD','MDT-CM'))
+        # Formas válidas del mismo código, sufijos del archivo y siglas distintas no se tocan.
+        for leidas,nombre in (('MDT/CM','MDT-CM'),('GM-MDT','G.M-MDT'),('G.M-MDT','G.M-MDT-1'),
+                              ('G.M-MDT','G.M-MDT-copia'),('MDT/GM','MDT/OPP'),('UL-MDT','G.M-MDT'),('G.M-MDT','G.M-MDT')):
+            self.assertFalse(siglas_confundidas(leidas,nombre),(leidas,nombre))
+        ficha,evidencia={'tipo':'Carta','numero':'399','anio':2024,'siglas':'G.iVi'},{}
+        completar_desde_archivo(ficha,evidencia,'CARTA N° 399-2024-G.M-MDT.pdf','')
+        self.assertEqual(ficha['siglas'],'G.M-MDT')
+        self.assertTrue(evidencia['siglas']['corregido_por_nombre'])
+
+    def test_29b_directorio_de_funcionarios(self):
+        from personas import normalizar_persona
+        from lectura import remitente_siga
+        logistica = 'CPC. ZARAIN VILA BALLON · JEFE DE LA UNIDAD DE LOGÍSTICA DE LA MDT.'
+        # Restos del sello «RECIBIDO» y título mal leído.
+        self.assertEqual(normalizar_persona('CPE. ZARAIN VILA BALLON Feciaia A: EN · JEFE DE LA UNIDAD DE LOGÍSTICA DE LA MDT. ne E al ct LE'), logistica)
+        self.assertEqual(normalizar_persona('ortena Se tésienica · cPC.ZARAIN VILA BALLON ¿ECISBIDO'), 'CPC. ZARAIN VILA BALLON')
+        self.assertEqual(normalizar_persona('LIE. ADM. ROGER ARGOS BALTISTA · JEFE DE LA UNIDAD DE LOGÍSTICA DE LA MOT.'),
+                         'LIC. ADM. ROGER ARCOS BAUTISTA · JEFE DE LA UNIDAD DE LOGÍSTICA DE LA MDT.')
+        self.assertEqual(normalizar_persona('CPCC. Fidencio Choqu'), 'CPCC. Fidencio Choque Durand')
+        # Un cargo limpio que no está en la lista se conserva; un nombre desconocido no se toca.
+        self.assertEqual(normalizar_persona('ING. JULIO DUEÑAS DURAND · JEFE DE DEFENSA CIVIL Y GESTIÓN DE RIESGOS'),
+                         'ING. JULIO DUEÑAS DURAND · JEFE DE DEFENSA CIVIL Y GESTIÓN DE RIESGOS')
+        self.assertEqual(normalizar_persona('SR. RONALD AEDO POZO'), 'SR. RONALD AEDO POZO')
+        # «GODO» del regidor 3 leído como número por el OCR.
+        regidor3 = ' · REGIDOR 3 DE LA MUNICIPALIDAD DISTRITAL DE TAMBURCO'
+        for leido in ('TEC. 6000 FREDO RAMOS PALOMINO', 'TEC. 8000 FREDO RAMOS PALOMINO',
+                      'TEC. E000 FREDO RAMOS PALOMIND', 'TEC. 6000 FREDO RAMOS PÁLOMINO'):
+            self.assertEqual(normalizar_persona(leido + regidor3), 'TEC. GODO FREDO RAMOS PALOMINO' + regidor3)
+        self.assertEqual(normalizar_persona('SR. ALFREDO AEDO CABALLERO'), 'SR. ALFREDO AEDO CABALLERO')
+        # Sin número en el papel no se inventa uno; un número mal leído se corrige con el directorio.
+        sin_numero = ' · REGIDOR DE LA MUNICIPALIDAD DISTRITAL DE TAMBURCO'
+        self.assertEqual(normalizar_persona('LIC. NATALY HUARACA VILLARROEL' + sin_numero), 'LIC. NATALY HUARACA VILLARROEL' + sin_numero)
+        self.assertEqual(normalizar_persona('SRA. MARICRUZ SAAVEDRA PEREIRA · REGIDOR 3 DE LA MUNICIPALIDAD DISTRITAL DE TAMBURCO'),
+                         'SRA. MARICRUZ SAAVEDRA PEREIRA · REGIDOR 5 DE LA MUNICIPALIDAD DISTRITAL DE TAMBURCO')
+        self.assertEqual(normalizar_persona('SR. JUAN PEREZ · REGIDOR 2 DE LA MUNICIPALIDAD DISTRITAL DE TAMBURCO'),
+                         'SR. JUAN PEREZ · REGIDOR 2 DE LA MUNICIPALIDAD DISTRITAL DE TAMBURCO')
+        # Quien emite los documentos del SIGA.
+        self.assertEqual(remitente_siga('UNIDAD EJECUTORA : 009 MUNICIPALIDAD DISTRITAL DE TAMBURCO\nCentro de Costo: 300259.06.01 GERENCIA MUNICIPAL\n')[0],
+                         'Gerencia Municipal - Municipalidad Distrital de Tamburco')
+        self.assertEqual(remitente_siga('UNIDAD EJECUTORA: MUNICIPALIDAD DISTRITAL DE TAMBURCO oia] mes | Año |')[0],
+                         'MUNICIPALIDAD DISTRITAL DE TAMBURCO')
+
+    def test_23_expedientes_comodines_literales(self):
+        r=self.clientes['admin'].get('/api/operaciones/expedientes',params={'q':'%'})
+        self.assertEqual(r.status_code,200,r.text)
+        self.assertTrue(all('%' in (e['codigo']+e['titulo']) for e in r.json()['items']))
+
+    def test_32_cambio_de_contrasena_propia(self):
+        c=self.clientes['registro']
+        r=c.post('/api/auth/clave',json={'actual':'Equivocada123','nueva':'OtraClaveSegura77'})
+        self.assertEqual(r.status_code,403,r.text)
+        r=c.post('/api/auth/clave',json={'actual':'ClaveParaPrueba99','nueva':'ClaveParaPrueba99'})
+        self.assertEqual(r.status_code,422,r.text)
+        self.assertEqual(c.post('/api/auth/clave',json={'actual':'ClaveParaPrueba99','nueva':'abcdefghijkl'}).status_code,422)
+        # Otra sesión abierta de la misma cuenta se cierra; la de este equipo sigue.
+        with TestClient(sistema.app, headers=ORIGEN) as otro:
+            self.assertEqual(otro.post('/api/auth/ingresar',json={'correo':'registro@prueba.local','clave':'ClaveParaPrueba99'}).status_code,200)
+            r=c.post('/api/auth/clave',json={'actual':'ClaveParaPrueba99','nueva':'OtraClaveSegura77'})
+            self.assertEqual(r.status_code,200,r.text)
+            self.assertEqual(otro.get('/api/auth/usuario').status_code,401)
+        self.assertEqual(c.get('/api/auth/usuario').status_code,200)
+        with TestClient(sistema.app, headers=ORIGEN) as nuevo:
+            self.assertEqual(nuevo.post('/api/auth/ingresar',json={'correo':'registro@prueba.local','clave':'OtraClaveSegura77'}).status_code,200)
+        self.assertEqual(c.post('/api/auth/clave',json={'actual':'OtraClaveSegura77','nueva':'ClaveParaPrueba99'}).status_code,200)
+
+    def test_33_fichas_incompletas_y_fechas_del_numero(self):
+        from lectura import completar_desde_archivo, extraer_intervinientes
+        doc=self.cargar('incompleta-033')
+        r=self.aprobar(doc,numero='933',fecha=None,destinatario='',confirmar_incompleta=False)
+        self.assertEqual(r.status_code,422); self.assertIn('la fecha y el destinatario',r.json()['detail'])
+        r=self.aprobar(doc,numero='933',fecha=None,destinatario='',confirmar_incompleta=True)
+        self.assertEqual(r.status_code,200,r.text)
+        # Lo confirmado queda guardado: ya no sale en «Fichas incompletas» ni se vuelve a pedir la casilla.
+        aprobada=r.json()
+        self.assertEqual(aprobada['sin_dato_en_documento']['campos'],['la fecha','el destinatario'])
+        r=self.clientes['consulta'].get('/api/documentos',params={'incompletas':'true','pagina':1})
+        self.assertNotIn(doc['id'],[d['id'] for d in r.json()['items']])
+        r=self.clientes['admin'].put('/api/documentos/'+doc['id']+'/ficha',json={**aprobada['ficha'],'asunto':'ASUNTO REVISADO OTRA VEZ',
+            'version':aprobada['version'],'observacion':'Se corrige solo el asunto tras revisar el PDF.'})
+        self.assertEqual(r.status_code,200,r.text)
+        self.assertEqual(r.json()['sin_dato_en_documento']['campos'],['la fecha','el destinatario'])
+        # Si después se escribe el dato, la confirmación de ese campo desaparece.
+        corregida=r.json()
+        r=self.clientes['admin'].put('/api/documentos/'+doc['id']+'/ficha',json={**corregida['ficha'],'fecha':'2024-05-02',
+            'version':corregida['version'],'observacion':'Se encontró la fecha en el sello del PDF.'})
+        self.assertEqual(r.status_code,200,r.text)
+        self.assertEqual(r.json()['sin_dato_en_documento']['campos'],['el destinatario'])
+        # Un acuerdo no lleva destinatario: solo falta la fecha.
+        from app import datos_faltantes
+        self.assertEqual(datos_faltantes({'tipo':'Acuerdo','fecha':None,'destinatario':''}),['la fecha'])
+        # La CARTA N° 127-2024 dice «23 de abril del 2023»: se usa el año del número.
+        ficha,evidencia={'tipo':'Carta','numero':'127','anio':2024,'fecha':'2023-04-23'},{}
+        completar_desde_archivo(ficha,evidencia,'CARTA N° 127-2024-G.M-MDT.pdf','CARTA N° 127-2024-G.M-MDT.pdf')
+        self.assertEqual(ficha['fecha'],'2024-04-23'); self.assertIn('dice «2023»',evidencia['fecha']['origen'])
+        # Destinatario sin «SEÑOR:» debajo del número, y bloque «Á :» de carta múltiple.
+        ficha={}
+        extraer_intervinientes('Tamburco, 17 de Junio del 2024\nCARTA N*202-2024-G.M-MDT.\nCPC. ZARAIN VILA BALLON ont\n'
+                               'JEFE DE LA UNIDAD DE LOGÍSTICA DE LA MDT.\nPresente.-\nASUNTO : REQUERIMIENTO',ficha,{})
+        self.assertTrue(ficha['destinatario'].startswith('CPC. ZARAIN VILA BALLON'))
+        self.assertIn('JEFE DE LA UNIDAD DE LOGÍSTICA',ficha['destinatario'])
+        ficha={}
+        extraer_intervinientes('CARTA MÚLTIPLE N? 048 - 2024\nÁ : ABOG. MARCOS E. SUAREZ VALDIVIA\nASESOR LEGAL EXTERNO\n'
+                               'CPC. JERICÓ MADERA DORADO\nJEFE DE LA UNIDAD DE CONTABILIDAD\nASUNTO : CONVOCA',ficha,{})
+        self.assertEqual(len(ficha['destinatario'].split('; ')),2)
+
+    def test_34_fechas_con_digitos_confundidos_por_el_ocr(self):
+        from lectura import fecha_documental, fecha_cabecera
+        casos={'Tamburco, 0Í de marzo del 2024.':'2024-03-01','Tamburco, Dl de marzo del 2024.':'2024-03-01',
+               ':Tamburco, 3D de octubre del 2024.':'2024-10-30','Tamburco, Z6 de marzo del 2024.':'2024-03-26',
+               'Tamburca, ll de Junio del 2024,':'2024-06-11','Tamburco, 05 dexjulio del 2924.':'2024-07-05',
+               'Tamburco, 0l de marzo del 2074.':'2024-03-01',
+               # El «1» del día leído como «(» o «[» en letra estrecha (CARTA MÚLTIPLE 034: «18 de Julio»).
+               'FECHA — : Tamburco, (8 de Julio del 2024.':'2024-07-18','Tamburco, [5 de Marzo del 2024':'2024-03-15',
+               'Tamburco, (2 de marzo del 2074.':'2024-03-12'}
+        for linea,esperada in casos.items():
+            self.assertEqual(fecha_documental(linea,2024),esperada,linea)
+        # Un año real distinto (una ley citada) no se cambia por el del documento.
+        self.assertEqual(fecha_documental('Ley N* 30305 de fecha 10 de marzo de 2015',2024),'2015-03-10')
+        # Carta múltiple: la fecha va rotulada debajo del ASUNTO; el «Fecha:» del sello no cuenta.
+        f,e={'anio':2024},{}
+        fecha_cabecera('CARTA MÚLTIPLE N° 006-2024-MDT/GM\nA : ING. JULIO DUEÑAS DURAN\nASUNTO : CITA\nFECHA\n'
+                       ': Tamburco, 0Í de marzo del 2024.\nPor medio del presente',f,e)
+        self.assertEqual(f['fecha'],'2024-03-01')
+        f,e={'anio':2024},{}
+        fecha_cabecera('Tamburco, 09 de Agosto del 2024.\nRECIBIDO\nFecha:..1.2 AGO\nCONFORMIDAD N* 071-2024',f,e)
+        self.assertEqual(f['fecha'],'2024-08-09')
+        # Acuerdo con la cabecera ilegible: fecha de la sesión si coincide el mes legible.
+        texto=('Tamburco, Jorge abril del:2024.\nACUERDO DE CONCEJO N° 0028-2024-MDT/CM\nVISTO:\n'
+               'El Acta de Sesión Ordinaria de Concejo Municipal N*08 de fecha 1 9 de abril del 2024,\n'
+               'el Informe de fecha 22 de marzo del 2024')
+        f,e={'anio':2024},{}
+        fecha_cabecera(texto,f,e)
+        self.assertEqual(f['fecha'],'2024-04-19'); self.assertIn('sesión',e['fecha']['origen'])
+        f,e={'anio':2024},{}
+        fecha_cabecera(texto.replace('Jorge abril','Jorge mayo'),f,e)
+        self.assertNotIn('fecha',f)
+
+    def test_35_buscar_faltantes_en_ficha_aprobada(self):
+        doc=self.cargar('faltantes-035')
+        r=self.aprobar(doc,numero='935',fecha=None,destinatario='',confirmar_incompleta=True)
+        self.assertEqual(r.status_code,200,r.text)
+        texto=('Tamburco, 0Í de marzo del 2024.\nCARTA N° 935-2024-G.M-MDT.\nSEÑOR(A):\nCPC. EVELIA MORA SIERRA\n'
+               'JEFE DE LA DIRECCIÓN DE PLANEAMIENTO Y PRESUPUESTO\nPresente.-\nASUNTO : REMITE')
+        with conexion() as sql:
+            sql.execute("UPDATE documentos SET datos=JSON_SET(datos,'$.paginas',JSON_ARRAY(%s),'$.ficha.anio',2024) WHERE id=%s",(texto,doc['id']))
+        r=self.clientes['admin'].post('/api/documentos/'+doc['id']+'/faltantes')
+        self.assertEqual(r.status_code,200,r.text)
+        datos=r.json()
+        self.assertEqual(datos['valores']['fecha'],'2024-03-01')
+        self.assertTrue(datos['valores']['destinatario'].startswith('CPC. EVELIA MORA SIERRA'))
+        self.assertEqual(datos['siguen_faltando'],[])
+        # Solo propone: la ficha guardada sigue igual hasta «Guardar corrección».
+        self.assertIsNone(self.clientes['admin'].get('/api/documentos/'+doc['id']).json()['ficha']['fecha'])
+        self.assertEqual(self.clientes['consulta'].post('/api/documentos/'+doc['id']+'/faltantes').status_code,403)
+
+    def test_36_mes_abreviado_del_fechador(self):
+        from lectura import mes_sello
+        for palabra,mes in {'FEB':2,'FER':2,'F£B.':2,'SET':9,'AGO.':8,'DIC':12,'0CT':10}.items():
+            self.assertEqual(mes_sello(palabra),mes,palabra)
+        for palabra in ('CARGA.','Gettión','MAX','25','Fecha'):
+            self.assertIsNone(mes_sello(palabra),palabra)
+
+    def test_39_fecha_con_ia_solo_si_los_recortes_coinciden(self):
+        from PIL import Image
+        from lectura import fecha_con_ia
+        pagina=Image.new('RGB',(2480,3508),'white')
+        def lector(respuestas):
+            cola=list(respuestas)
+            return lambda imagen: cola.pop(0)
+        # Dos o más recortes con la misma fecha: se acepta.
+        self.assertEqual(fecha_con_ia(pagina,2024,lector(['Tamburco, 29 de noviembre de 2024','Tamburco','Tamburco 29 de Noviembre del 2024','']))[0],'2024-11-29')
+        # Recortes que no coinciden (la IA leyó el fechador en uno): no se acepta nada.
+        self.assertEqual(fecha_con_ia(pagina,2024,lector(['Tamburco, 08 de Mayo del 2024','Tamburco, 09 de Mayo del 2024','Tamburco, 09 de Mayo del 2024','Tamburco']))[0],None)
+        # Tres coinciden frente a una sola distinta: se acepta la mayoritaria.
+        self.assertEqual(fecha_con_ia(pagina,2024,lector(['Tamburco, 31 de Enero del 2024','Tamburco, 31 de Mayo del 2024','Tamburco, 31 de Enero del 2024','Tamburco, 31 de enero de 2024']))[0],'2024-01-31')
+        # Una sola lectura no basta.
+        self.assertEqual(fecha_con_ia(pagina,2024,lector(['Tamburco, 31 de Enero del 2024','','Tamburco','']))[0],None)
+        # Año distinto del número del documento: fecha inventada por el modelo (CARTA MÚLTIPLE 045), no se acepta.
+        self.assertEqual(fecha_con_ia(pagina,2024,lector(['Tamburco, 15 de octubre de 2023']*4))[0],None)
+        # IA apagada u ocupada: sin fecha y sin error.
+        def apagada(imagen): raise RuntimeError('sin IA')
+        self.assertEqual(fecha_con_ia(pagina,2024,apagada),(None,''))
+
+    def test_38_fecha_de_linea_tapada_por_el_sello(self):
+        from lectura import fecha_suelta
+        casos={'Tamburge..30.de-Mavo del 2024':'2024-05-30','Tamburco, 02- de Mayo del 2024':'2024-05-02',
+               'Tamburco, 13 de.Diciembre del2024_—':'2024-12-13','Tamburgo,-30.de- Mayo del 2024':'2024-05-30',
+               'Tamburco, Z9 de Octubre':'2024-10-29'}
+        for linea,esperada in casos.items():
+            self.assertEqual(fecha_suelta(linea,2024),esperada,linea)
+        for linea in ('Tamburgp=29 desscridase del2o91__','Tamburse_21 4 RAR','Tamburco; 92-de-Mayo-del-2024'):
+            self.assertIsNone(fecha_suelta(linea,2024),linea)
+
+    @unittest.skipUnless(tesseract_ejecutable() and Path('C:/Windows/Fonts/arialbd.ttf').is_file(), 'Requiere Tesseract y Arial')
+    def test_37_fecha_del_sello_de_recepcion(self):
+        from PIL import Image, ImageDraw, ImageFont
+        from lectura import fecha_sello
+        pagina=Image.new('RGB',(2480,3508),'white')
+        dibujo=ImageDraw.Draw(pagina)
+        dibujo.text((300,1100),'CARTA N° 071-2024-G.M-MDT.',fill='black',font=ImageFont.truetype('C:/Windows/Fonts/arialbd.ttf',60))
+        dibujo.rectangle((1750,560,2350,980),outline=(40,40,170),width=6)
+        dibujo.text((1800,600),'RECIBIDO',fill=(40,40,170),font=ImageFont.truetype('C:/Windows/Fonts/arialbd.ttf',70))
+        dibujo.text((1850,740),'26 FEB 2024',fill=(200,30,40),font=ImageFont.truetype('C:/Windows/Fonts/arialbd.ttf',80))
+        self.assertEqual(fecha_sello(pagina,tesseract_ejecutable(),2024),('2024-02-26','26 FEB 2024'))
+        # Con su propia línea «Tamburco, …» junto al sello, la fecha del fechador (recepción) no se usa.
+        dibujo.text((1150,600),'Tamburco, 25 de',fill='black',font=ImageFont.truetype('C:/Windows/Fonts/arial.ttf',50))
+        self.assertEqual(fecha_sello(pagina,tesseract_ejecutable(),2024),(None,''))
+        # Sin sello de color no se inventa una fecha.
+        self.assertEqual(fecha_sello(Image.new('RGB',(2480,3508),'white'),tesseract_ejecutable(),2024),(None,''))
 
     @classmethod
     def tearDownClass(cls):

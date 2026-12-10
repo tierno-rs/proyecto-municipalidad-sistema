@@ -11,8 +11,9 @@ def reporte_documentos(registros, anio=None, titulo="Reporte documental"):
     fuente = escritor._add_object(font)
     paginas, lineas = [], []
     for indice, fila in enumerate(registros, 1):
-        nombre, tipo, numero, periodo, movimiento, asunto = fila
-        contenido = [f'{indice}. {nombre}', f'{tipo} | N. {numero} | {periodo} | {movimiento}', 'Asunto: ' + str(asunto or 'Sin asunto')]
+        nombre, tipo, numero, periodo, movimiento, asunto, *detalles = fila
+        contenido = [f'{indice}. {nombre}', f'{tipo} | N. {numero} | {periodo} | {movimiento}', *[d for d in detalles if d],
+                     'Asunto: ' + str(asunto or 'Sin asunto')]
         bloque = [linea for texto in contenido for linea in (textwrap.wrap(' '.join(str(texto).split()), width=100) or [''])]
         if lineas and len(bloque) < 38 and len(lineas)+len(bloque)+1 > 38:
             paginas.append(lineas); lineas=[]

@@ -3,7 +3,7 @@ import argparse
 from getpass import getpass
 
 from mysql_db import conexion, inicializar
-from usuarios import ROLES, hash_clave
+from usuarios import CLAVE_MINIMA, ROLES, hash_clave, validar_clave
 
 
 def main():
@@ -15,9 +15,13 @@ def main():
     inicializar()
     nueva_clave = None
     if args.restablecer_clave:
-        clave = getpass('Nueva contraseña (8 caracteres o más): ')
-        if len(clave) < 8 or clave != getpass('Confirma la contraseña: '):
-            raise SystemExit('Contraseña inválida o confirmación distinta.')
+        clave = getpass(f'Nueva contraseña ({CLAVE_MINIMA} caracteres o más, con letras y números): ')
+        try:
+            validar_clave(clave, args.correo)
+        except ValueError as error:
+            raise SystemExit(str(error))
+        if clave != getpass('Confirma la contraseña: '):
+            raise SystemExit('La confirmación no coincide.')
         nueva_clave = hash_clave(clave)
     with conexion() as sql:
         sql.execute('SELECT id FROM usuarios WHERE correo=%s FOR UPDATE', (args.correo.strip().lower(),))

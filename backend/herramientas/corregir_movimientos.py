@@ -2,6 +2,10 @@
 
 Sin --aplicar solo informa. Conserva estado, contenido del PDF y nombre.
 """
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))  # módulos del backend
+
 import argparse
 import copy
 import json
@@ -44,7 +48,7 @@ def main():
         if movimiento != original['ficha'].get('movimiento'):
             print(original['original'], original['ficha'].get('movimiento'), '->', movimiento, flush=True)
     if args.aplicar and cambios:
-        respaldo = Path(__file__).parent / 'data' / ('antes-reclasificacion-' + datetime.now().strftime('%Y%m%d-%H%M%S') + '.json')
+        respaldo = Path(__file__).resolve().parent.parent / 'data' / ('antes-reclasificacion-' + datetime.now().strftime('%Y%m%d-%H%M%S') + '.json')
         respaldo.write_text(json.dumps([antes for antes, _ in cambios], ensure_ascii=False, indent=2), encoding='utf-8')
         with conexion() as sql:
             sql.execute("SELECT id FROM usuarios WHERE rol='admin' AND activo=1 ORDER BY creado LIMIT 1")

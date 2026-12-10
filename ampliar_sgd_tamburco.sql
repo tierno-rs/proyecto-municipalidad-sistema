@@ -164,9 +164,10 @@ CREATE TABLE IF NOT EXISTS auditoria (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Catalogos iniciales. Se pueden volver a ejecutar sin duplicar nombres.
+-- Debe coincidir con lectura.TIPOS. El backend lo verifica y corrige al iniciar.
 INSERT INTO tipos_documentales (nombre) VALUES
-('Carta'), ('Informe'), ('Memorando'), ('Acuerdo'), ('Resolucion'),
-('Oficio'), ('Solicitud'), ('Acta'), ('Otros')
+('Carta'), ('Memorando múltiple'), ('Memorando'), ('Informe'), ('Oficio'),
+('Resolución'), ('Acuerdo'), ('Contrato'), ('Otro')
 ON DUPLICATE KEY UPDATE nombre=VALUES(nombre);
 
 INSERT INTO areas (nombre, siglas) VALUES ('Gerencia Municipal', 'GM')

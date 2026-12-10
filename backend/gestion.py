@@ -8,11 +8,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from integracion import auditar
 from mysql_db import conexion
-from usuarios import hash_clave, identidad, Registro
+from usuarios import CLAVE_MINIMA, hash_clave, identidad, Registro, validar_clave
 from pymysql.err import IntegrityError
 from uuid import uuid4
 from fastapi.responses import FileResponse
-from respaldos import crear_respaldo, directorio_respaldos
+from respaldos import PATRON_RESPALDO, crear_respaldo, directorio_respaldos, mismo_disco, respaldos_existentes
+import os
 import re
 
 router = APIRouter(prefix='/api/gestion')
@@ -61,7 +62,12 @@ def crear_usuario(datos: NuevaCuenta, usuario: Usuario):
 
 class Clave(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    clave: str = Field(min_length=8, max_length=256)
+    clave: str = Field(min_length=CLAVE_MINIMA, max_length=256)
+
+    @field_validator('clave')
+    @classmethod
+    def clave_segura(cls, valor):
+        return validar_clave(valor)
 
 
 @router.get('/usuarios')
@@ -174,7 +180,10 @@ def crear_catalogo(tabla: str, datos: Catalogo, usuario: Usuario):
 @router.get('/respaldos')
 def listar_respaldos(usuario: Usuario):
     administrador(usuario)
-    return [{'nombre': p.name, 'bytes': p.stat().st_size} for p in sorted(directorio_respaldos().glob('archivo-*.zip'), reverse=True)]
+    return {'items': [{'nombre': p.name, 'bytes': p.stat().st_size, 'cifrado': p.name.endswith('.cifrado')}
+                      for p in respaldos_existentes()],
+            'mismo_disco': mismo_disco(), 'cifrado': bool(os.getenv('ARCHIVO_RESPALDO_CLAVE')),
+            'conservar': int(os.getenv('ARCHIVO_RESPALDOS_CONSERVAR', '14'))}
 
 
 @router.post('/respaldos')
@@ -192,11 +201,11 @@ def respaldar(usuario: Usuario):
 @router.get('/respaldos/{nombre}')
 def descargar_respaldo(nombre: str, usuario: Usuario):
     administrador(usuario)
-    if not re.fullmatch(r'archivo-\d{8}-\d{6}-[a-f0-9]{8}\.zip', nombre):
+    if not re.fullmatch(PATRON_RESPALDO, nombre):
         raise HTTPException(404, 'El respaldo no existe.')
     archivo = directorio_respaldos() / nombre
     if not archivo.is_file():
         raise HTTPException(404, 'El respaldo no existe.')
     with conexion() as sql:
         auditar(sql, usuario['uid'], 'descargar_respaldo', 'respaldos', nombre)
-    return FileResponse(archivo, filename=nombre, media_type='application/zip')
+    return FileResponse(archivo, filename=nombre, media_type='application/octet-stream' if nombre.endswith('.cifrado') else 'application/zip')

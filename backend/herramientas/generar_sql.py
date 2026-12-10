@@ -1,9 +1,13 @@
 """Genera el script completo y repetible para DBeaver desde los esquemas del backend."""
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))  # módulos del backend
+
 from pathlib import Path
 
 
 def generar():
-    backend = Path(__file__).resolve().parent
+    backend = Path(__file__).resolve().parent.parent
     raiz = backend.parent
     cabecera = ('-- Archivo Digital de Gerencia. MySQL / MariaDB 10.4 (XAMPP).\n'
                 '-- Ejecutar el archivo completo como SCRIPT en DBeaver: Alt+X.\n'

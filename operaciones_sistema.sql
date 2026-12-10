@@ -46,3 +46,11 @@ SELECT d.id,
  STR_TO_DATE(LEFT(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(d.datos,'$.aprobado')),'null'),19),'%Y-%m-%dT%H:%i:%s'),
  NULLIF(JSON_UNQUOTE(JSON_EXTRACT(d.datos,'$.creado_por')),'null')
 FROM documentos d LEFT JOIN documento_metricas m ON m.documento_id=d.id WHERE m.documento_id IS NULL;
+
+-- Búsqueda indexada: texto normalizado (ficha + OCR) con índice FULLTEXT.
+-- El backend completa las filas existentes al iniciar (texto_busqueda IS NULL).
+ALTER TABLE documentos ADD COLUMN IF NOT EXISTS texto_busqueda LONGTEXT NULL;
+CREATE FULLTEXT INDEX IF NOT EXISTS idx_documentos_texto ON documentos (texto_busqueda);
+
+-- Cuenta las veces que un PDF interrumpió al trabajador de carga, para no reintentarlo sin fin.
+ALTER TABLE carga_archivos ADD COLUMN IF NOT EXISTS interrupciones INT NOT NULL DEFAULT 0;

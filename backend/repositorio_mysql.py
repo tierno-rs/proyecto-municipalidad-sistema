@@ -12,6 +12,11 @@ from fastapi import HTTPException
 
 from mysql_db import conexion, inicializar
 from integracion import sincronizar
+from busqueda import texto_indexable
+
+
+class PDFNoEncontrado(FileNotFoundError):
+    """La ficha existe pero su PDF original no está en la carpeta de datos."""
 
 
 class MySQL:
@@ -66,7 +71,7 @@ class MySQL:
             doc['estado'], doc.get('nombre', ''), ficha.get('tipo') or '',
             str(ficha.get('numero') or ''), ficha.get('anio') or None,
             ficha.get('movimiento') or '', doc.get('documento_principal'),
-            json.dumps(doc, ensure_ascii=False), doc['id'],
+            texto_indexable(doc), json.dumps(doc, ensure_ascii=False), doc['id'],
         )
 
     def get(self, clave):
@@ -75,19 +80,40 @@ class MySQL:
             row = sql.fetchone()
         return json.loads(row['datos']) if row else None
 
-    def listar(self, estado, incluir_texto, anio=None, tipo='', movimiento=''):
+    def listar(self, estado, incluir_texto, anio=None, tipo='', movimiento='', texto=None, codigos=()):
+        """Recorre documentos de un estado.
+
+        texto: expresión FULLTEXT en modo booleano; codigos: números normalizados
+        (sin ceros a la izquierda). Ambos filtran en MySQL antes de leer el JSON.
+        Con texto, cada documento trae '_sin_indice': True si su fila aún no tiene
+        texto indexado (importada por script) y por eso debe verificarse en Python;
+        esas filas siempre traen sus páginas.
+        """
         with conexion(streaming=True) as sql:
             filtros, valores = ['estado=%s'], [estado]
             for campo, valor in (('anio', anio), ('tipo', tipo), ('movimiento', movimiento)):
                 if valor:
                     filtros.append(campo + '=%s')
                     valores.append(valor)
-            columna = 'datos' if incluir_texto else "JSON_REMOVE(datos,'$.paginas') AS datos"
-            sql.execute('SELECT ' + columna + ' FROM documentos WHERE ' + ' AND '.join(filtros), valores)
+            for numero in codigos:
+                filtros.append("COALESCE(NULLIF(TRIM(LEADING '0' FROM numero),''),'0')=%s")
+                valores.append(numero)
+            columna = 'datos' if incluir_texto else "JSON_REMOVE(datos,'$.paginas')"
+            donde = ' AND '.join(filtros)
+            if texto:
+                # UNION en lugar de OR: así MySQL sí usa el índice FULLTEXT.
+                sql.execute(f'SELECT {columna} AS datos, 0 AS sin_indice FROM documentos WHERE {donde} '
+                            'AND MATCH(texto_busqueda) AGAINST (%s IN BOOLEAN MODE) '
+                            f'UNION ALL SELECT datos, 1 FROM documentos WHERE {donde} AND texto_busqueda IS NULL',
+                            [*valores, texto, *valores])
+            else:
+                sql.execute(f'SELECT {columna} AS datos, 0 AS sin_indice FROM documentos WHERE {donde}', valores)
             for fila in sql:
                 doc = json.loads(fila['datos'])
-                if not incluir_texto:
+                if not incluir_texto and not fila['sin_indice']:
                     doc.pop('paginas', None)
+                if texto:
+                    doc['_sin_indice'] = bool(fila['sin_indice'])
                 yield doc
 
     def paginar(self, estado, pagina, limite, anio=None, tipo='', movimiento='', propietario=None):
@@ -122,8 +148,8 @@ class MySQL:
             with conexion() as sql:
                 self.reservar_codigo(sql, doc)
                 sql.execute(
-                    'INSERT INTO documentos (estado,nombre,tipo,numero,anio,movimiento,documento_principal,datos,id) '
-                    'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)', self.valores(doc),
+                    'INSERT INTO documentos (estado,nombre,tipo,numero,anio,movimiento,documento_principal,texto_busqueda,datos,id) '
+                    'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)', self.valores(doc),
                 )
                 sincronizar(sql, doc, self.pdf_local, actor=doc.get('creado_por'), accion='carga')
         except IntegrityError as error:
@@ -146,7 +172,7 @@ class MySQL:
             doc['version'] = anterior.get('version', 0) + 1
             sql.execute(
                 'UPDATE documentos SET estado=%s,nombre=%s,tipo=%s,numero=%s,anio=%s,'
-                'movimiento=%s,documento_principal=%s,datos=%s WHERE id=%s', self.valores(doc),
+                'movimiento=%s,documento_principal=%s,texto_busqueda=%s,datos=%s WHERE id=%s', self.valores(doc),
             )
             sincronizar(sql, doc, self.pdf_local, anterior, actor,
                         accion or ('correccion' if estado == 'aprobado' else 'aprobacion' if doc['estado'] == 'aprobado' else 'lectura'), motivo)
@@ -154,8 +180,22 @@ class MySQL:
 
     def pdf(self, clave):
         if not re.fullmatch(r'[a-f0-9]{64}', clave):
-            raise FileNotFoundError('Identificador de PDF inválido.')
-        return (self.pdf_local / clave).read_bytes()
+            raise PDFNoEncontrado('Identificador de PDF inválido.')
+        try:
+            return (self.pdf_local / clave).read_bytes()
+        except FileNotFoundError as error:
+            raise PDFNoEncontrado(clave) from error
+
+    def existe_codigo(self, ficha, excluir=''):
+        """Mismo criterio que reservar_codigo (número sin ceros a la izquierda, siglas sin puntuación),
+        para avisar antes de intentar archivar: «000011» y «0011» son el mismo código."""
+        siglas = re.sub(r'[^\w]', '', ficha.get('siglas', '') or '').casefold()
+        numero = str(ficha.get('numero', '')).lstrip('0').upper()
+        with conexion() as sql:
+            sql.execute("SELECT datos FROM documentos WHERE estado='aprobado' AND tipo=%s AND anio=%s AND id<>%s",
+                        (ficha.get('tipo'), ficha.get('anio'), excluir))
+            return any(str((f := json.loads(fila['datos'])['ficha']).get('numero', '')).lstrip('0').upper() == numero
+                       and re.sub(r'[^\w]', '', f.get('siglas', '') or '').casefold() == siglas for fila in sql.fetchall())
 
     def existe_nombre(self, nombre):
         with conexion() as sql:

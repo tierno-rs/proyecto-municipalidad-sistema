@@ -63,6 +63,10 @@ def inicializar(nombre=None):
             if sentencia.strip():
                 sql.execute(sentencia)
         completar_metricas(sql)
+        from catalogo import unificar
+        from busqueda import completar_textos
+        unificar(sql)
+        completar_textos(sql)
 
 
 def completar_metricas(sql):

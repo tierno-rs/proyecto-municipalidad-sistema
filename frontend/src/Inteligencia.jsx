@@ -1,3 +1,4 @@
+import { plural } from './texto';
 import React, { useEffect, useRef, useState } from 'react';
 
 const etiquetas={titulo:'Título del documento',tipo:'Tipo documental',numero:'Número',anio:'Año',siglas:'Siglas',fecha:'Fecha',asunto:'Asunto',remitente:'Remitente',destinatario:'Destinatario',movimiento:'Movimiento'};
@@ -8,6 +9,24 @@ function Estrella(){return <svg width="22" height="22" viewBox="0 0 24 24" fill=
 function Cita({item,alFuente}){return <div className="ia-cita"><span>“{item.cita}”</span><button type="button" onClick={()=>alFuente?.(item.pagina,item.documento_id)}>Ver página {item.pagina} <span aria-hidden="true">↗</span></button></div>;}
 
 function Respuesta({datos,alFuente}){return <div className="ia-respuesta">{datos?.afirmaciones?.map((a,i)=><article key={i}><p>{a.texto}</p>{a.nombre && <small>{a.nombre}</small>}<Cita item={a} alFuente={alFuente}/></article>)}{datos?.mensaje && <p className="vacio">{datos.mensaje}</p>}</div>;}
+
+// Comparación sin mayúsculas, tildes ni espacios: «Remitir Certificación…» = «REMITIR CERTIFICACIÓN…».
+const comparable=v=>String(v??'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase().replace(/[^a-z0-9]/g,'');
+function igualAFicha(c,documento){
+  if(c.campo==='titulo')return comparable(c.valor)===comparable(String(documento.nombre||'').replace(/\.pdf$/i,''));
+  const actual=documento.ficha?.[c.campo];
+  return actual!=null && actual!=='' && comparable(actual)===comparable(c.valor);
+}
+const mostrar=(campo,valor)=>campo==='fecha' && /^\d{4}-\d{2}-\d{2}$/.test(String(valor)) ? String(valor).split('-').reverse().join('/') : String(valor);
+// Sugerencias que son texto del membrete o lectura dañada: no aportan y confunden.
+function ilegible(c){
+  const v=String(c.valor||'');
+  if(/a[ñn]o del bicentenario|conmemoraci[oó]n|heroicas batallas|gesti[oó]n\s+20\d\d\s*-\s*20\d\d/i.test(v))return true;
+  if(c.campo!=='asunto' && c.campo!=='titulo' && v.length>140)return true;
+  const palabras=v.split(/\s+/).filter(Boolean);
+  const raras=palabras.filter(p=>/^[a-zà-ÿ]{1,2}$/i.test(p) && !/^(de|la|el|y|e|o|a|en|al|lo|n°|del|su|se)$/i.test(p)).length;
+  return palabras.length>=6 && raras/palabras.length>.3;
+}
 
 export function PanelIA({api,documento,puedeAplicar,alAplicar,alFuente}){
   const [estado,setEstado]=useState({estado:'cargando'});
@@ -24,14 +43,14 @@ export function PanelIA({api,documento,puedeAplicar,alAplicar,alFuente}){
   const estadoPrevio=useRef('');
   useEffect(()=>{
     let activa=true;
-    async function leer(){try{const r=await api('/ia/documentos/'+documento.id);if(!activa)return;setEstado(r);if(r.id!==estadoPrevio.current && r.estado==='completado'){estadoPrevio.current=r.id;setSeleccion(r.resultado.campos.filter(c=>c.verificacion==='literal' && (c.campo!=='titulo'||!documento.nombre_personalizado)).map(c=>c.campo));setConfirmado(false);}}catch(e){if(activa)setError(e.message);}}
+    async function leer(){try{const r=await api('/ia/documentos/'+documento.id);if(!activa)return;setEstado(r);if(r.id!==estadoPrevio.current && r.estado==='completado'){estadoPrevio.current=r.id;setSeleccion(r.resultado.campos.filter(c=>c.verificacion==='literal' && !ilegible(c) && !igualAFicha(c,documento) && (c.campo!=='titulo'||!documento.nombre_personalizado)).map(c=>c.campo));setConfirmado(false);}}catch(e){if(activa)setError(e.message);}}
     leer();api('/ia/estado').then(r=>{if(activa)setServicio(r);}).catch(e=>{if(activa)setError(e.message);});
     const timer=setInterval(leer,3500);return()=>{activa=false;clearInterval(timer);};
   },[documento.id]);
   async function analizar(){setBusy(true);setError('');setAviso('');try{await api('/ia/documentos/'+documento.id,{method:'POST'});setEstado(await api('/ia/documentos/'+documento.id));setServicio(await api('/ia/estado'));}catch(e){setError(e.message);}finally{setBusy(false);}}
   async function preguntar(e){e.preventDefault();setBusy(true);setError('');setRespuesta(null);try{setRespuesta(await api('/ia/documentos/'+documento.id+'/preguntar',enviar({pregunta})));}catch(e){setError(e.message);}finally{setBusy(false);}}
   function aplicar(){
-    const campos=estado.resultado.campos.filter(c=>seleccion.includes(c.campo));const ficha={};let nombre;
+    const campos=estado.resultado.campos.filter(c=>seleccion.includes(c.campo)&&!ilegible(c)&&!igualAFicha(c,documento));const ficha={};let nombre;
     for(const c of campos){
       if(c.campo==='titulo'){nombre=c.valor.replace(/[<>:"/\\|\x00-\x1f\x7f]/g,'-').replace(/[?*]/g,'').replace(/[ .-]+$/,'').slice(0,236)+'.pdf';}
       else ficha[c.campo]=c.campo==='anio'?Number(c.valor):c.valor;
@@ -40,9 +59,13 @@ export function PanelIA({api,documento,puedeAplicar,alAplicar,alFuente}){
   }
   const enCurso=['pendiente','procesando'].includes(estado.estado);
   const datos=estado.resultado;
-  const interpretaciones=datos?.campos.some(c=>seleccion.includes(c.campo)&&c.verificacion!=='literal');
+  const legibles=(datos?.campos||[]).filter(c=>!ilegible(c));
+  const descartadas=(datos?.campos?.length||0)-legibles.length;
+  const iguales=legibles.filter(c=>igualAFicha(c,documento));
+  const cambios=legibles.filter(c=>!igualAFicha(c,documento));
+  const interpretaciones=cambios.some(c=>seleccion.includes(c.campo)&&c.verificacion!=='literal');
   return <section className="ia-panel" aria-label="Inteligencia artificial del documento">
-    <header className="ia-cabecera"><span className="ia-emblema"><Estrella/></span><div><span className="ia-eyebrow">ASISTENTE DE GERENCIA</span><h3>Una segunda lectura, con IA</h3><p>Datos y respuestas respaldados por tu documento.</p></div><span className={'ia-disponible '+(servicio?.disponible?'lista':'')}>{servicio?.disponible?'Local · disponible':'IA local'}</span></header>
+    <header className="ia-cabecera ia-compacta"><span className="ia-emblema"><Estrella/></span><h3>Segunda lectura con IA</h3><span className={'ia-disponible '+(servicio?.disponible?'lista':'')}>{servicio?.disponible?'Local · disponible':servicio?.habilitada===false?'IA desactivada':'IA local · no disponible'}</span></header>
     <div className="ia-contenido">
       {!servicio?.disponible && servicio && <p className="ia-nota">{servicio.mensaje} El reconocimiento OCR sigue disponible.</p>}
       <div className="ia-barra"><div className="ia-tabs" role="group" aria-label="Herramientas de IA">{[['datos','Sugerencias'],['resumen','Resumen'],['preguntar','Preguntar']].map(([k,v])=><button type="button" key={k} aria-pressed={tab===k} onClick={()=>setTab(k)}>{v}</button>)}</div><button type="button" className="ia-boton" disabled={busy||enCurso||!servicio?.disponible} onClick={analizar}><Estrella/>{enCurso?'Analizando…':datos?'Analizar de nuevo':'Analizar documento'}</button></div>
@@ -50,21 +73,29 @@ export function PanelIA({api,documento,puedeAplicar,alAplicar,alFuente}){
       {enCurso && <div className="ia-leyendo" role="status"><span className="ia-orbita"/><div><strong>{estado.estado==='pendiente'?'Tu documento está en cola':'La IA está leyendo el documento'}</strong><p>Puedes continuar trabajando. El resultado quedará guardado.</p></div></div>}
       {estado.desactualizado && datos && <p className="ia-nota">La ficha cambió después de este análisis. Compara las sugerencias o analiza de nuevo.</p>}
       {tab==='datos' && datos && <>
-        <div className="ia-intro"><strong>{datos.campos.length} sugerencias con fuente</strong><span>Selecciona solo los datos que verificaste.</span></div>
-        <div className="ia-campos">{(mostrarTodos?datos.campos:datos.campos.slice(0,4)).map(c=><article key={c.campo} className={seleccion.includes(c.campo)?'seleccionado':''}>
-          <div className="ia-campo-titulo"><label>{puedeAplicar && <input type="checkbox" checked={seleccion.includes(c.campo)} onChange={e=>setSeleccion(s=>e.target.checked?[...s,c.campo]:s.filter(x=>x!==c.campo))}/>}<strong>{etiquetas[c.campo]}</strong></label><span className={'ia-verificacion '+c.verificacion}>{c.verificacion==='literal'?'Coincide con el texto':'Interpretación · revisar'}</span></div>
-          <p className="ia-valor">{c.valor}</p>{documento.ficha?.[c.campo] && String(documento.ficha[c.campo])!==c.valor && <small className="ia-valor-actual">En la ficha: {documento.ficha[c.campo]}</small>}
-          <details><summary>Ver evidencia · página {c.pagina}</summary><Cita item={c} alFuente={alFuente}/></details>
-        </article>)}</div>
-        {datos.campos.length>4 && <button type="button" className="ia-mostrar" onClick={()=>setMostrarTodos(!mostrarTodos)}>{mostrarTodos?'Mostrar menos':`Ver las ${datos.campos.length} sugerencias`}</button>}
-        {!datos.campos.length && <p className="vacio">No hubo datos con citas verificables. Puedes revisar el OCR o volver a analizar.</p>}
-        {puedeAplicar && datos.campos.length>0 && <div className="ia-aplicar">{interpretaciones && <label className="check-linea"><input type="checkbox" checked={confirmado} onChange={e=>setConfirmado(e.target.checked)}/>Revisé las interpretaciones seleccionadas contra el PDF.</label>}<button type="button" className="ia-boton" disabled={!seleccion.length||(interpretaciones&&!confirmado)} onClick={aplicar}>Aplicar {seleccion.length} sugerencias al formulario <span aria-hidden="true">→</span></button><small>La ficha se guarda únicamente cuando tú lo confirmas.</small></div>}
+        {/* Solo se muestran los datos que cambiarían la ficha; los iguales se resumen en una línea. */}
+        {!cambios.length && <p className="ia-todo-ok"><span aria-hidden="true">✓</span> La IA coincide con la ficha{iguales.length ? ` en ${plural(iguales.length, 'dato')}` : ''}. No hay nada que cambiar.</p>}
+        {cambios.length>0 && <>
+          <p className="ia-resumen-linea"><strong>{plural(cambios.length, 'dato')} distinto{cambios.length===1?'':'s'} de la ficha</strong>{iguales.length>0 && <span> · {plural(iguales.length, 'coincide', 'coinciden')} ✓</span>}</p>
+          <ul className="ia-lista">{(mostrarTodos?cambios:cambios.slice(0,5)).map(c=>{const actual=documento.ficha?.[c.campo]; const marcado=seleccion.includes(c.campo); return <li key={c.campo} className={marcado?'seleccionado':''}>
+            <label className="ia-fila">
+              {puedeAplicar && <input type="checkbox" checked={marcado} onChange={e=>setSeleccion(s=>e.target.checked?[...s,c.campo]:s.filter(x=>x!==c.campo))}/>}
+              <span className="ia-campo">{etiquetas[c.campo]}</span>
+              <span className="ia-cambio">{actual ? <del title="Valor actual en la ficha">{mostrar(c.campo,actual)}</del> : <em>vacío</em>}<span aria-hidden="true" className="ia-flecha">→</span><ins>{mostrar(c.campo,c.valor)}</ins></span>
+              <span className={'ia-verificacion '+c.verificacion} title={c.verificacion==='literal'?'El valor aparece tal cual en el documento':'La IA lo dedujo: compruébalo en el PDF'}>{c.verificacion==='literal'?'Literal':'Revisar'}</span>
+            </label>
+            <button type="button" className="ia-fuente" onClick={()=>alFuente?.(c.pagina,c.documento_id)} title={'“'+c.cita+'”'}>pág. {c.pagina}</button>
+          </li>;})}</ul>
+          {cambios.length>5 && <button type="button" className="ia-mostrar" onClick={()=>setMostrarTodos(!mostrarTodos)}>{mostrarTodos?'Mostrar menos':`Ver ${cambios.length-5} más`}</button>}
+          {puedeAplicar && <div className="ia-aplicar">{interpretaciones && <label className="check-linea"><input type="checkbox" checked={confirmado} onChange={e=>setConfirmado(e.target.checked)}/>Revisé en el PDF los datos marcados como «Revisar».</label>}<button type="button" className="ia-boton" disabled={!seleccion.length||(interpretaciones&&!confirmado)} onClick={aplicar}>Aplicar {plural(seleccion.length, 'cambio')} <span aria-hidden="true">→</span></button><small>Se copian al formulario; nada se guarda hasta que apruebes.</small></div>}
+        </>}
+        {descartadas>0 && <p className="ia-descartadas">{plural(descartadas, 'sugerencia ilegible ocultada', 'sugerencias ilegibles ocultadas')} (texto del membrete u OCR dañado).</p>}
       </>}
       {tab==='resumen' && datos && <div className="ia-resumen"><div className="ia-intro"><strong>Lo que contiene el documento</strong><span>Resumen generado por IA · verifica las fuentes.</span></div>{datos.resumen.map((r,i)=><article key={i}><span className="ia-numero">{i+1}</span><div><p>{r.texto}</p><Cita item={r} alFuente={alFuente}/></div></article>)}{!datos.resumen.length && <p className="vacio">No se obtuvo un resumen respaldado por citas.</p>}{datos.observaciones.length>0 && <details><summary>Observaciones del análisis</summary><ul>{datos.observaciones.map((o,i)=><li key={i}>{o}</li>)}</ul></details>}</div>}
       {tab==='preguntar' && <div className="ia-preguntas"><p>Pregunta sobre las primeras páginas de este documento.</p><div className="ia-ejemplos">{['¿Cuál es el propósito del documento?','¿Qué se solicita y a quién?'].map(p=><button type="button" key={p} onClick={()=>setPregunta(p)}>{p}</button>)}</div><form onSubmit={preguntar}><label className="solo-lectores" htmlFor={'ia-pregunta-'+documento.id}>Tu pregunta</label><textarea id={'ia-pregunta-'+documento.id} value={pregunta} onChange={e=>setPregunta(e.target.value)} minLength={5} maxLength={700} placeholder="Escribe tu pregunta sobre este documento…" required rows={2}/><button className="ia-boton" disabled={busy||!servicio?.disponible}>{busy?'Consultando las fuentes…':'Preguntar a la IA'}</button></form><Respuesta datos={respuesta} alFuente={alFuente}/></div>}
       {!datos && !enCurso && tab!=='preguntar' && <div className="ia-vacio"><Estrella/><strong>Convierte el escaneo en información útil</strong><p>Obtén propuestas de título, datos de la ficha y un resumen. Siempre podrás comprobar de dónde salió cada dato.</p></div>}
       {aviso && <p className="destino" role="status">{aviso}</p>}
-    </div><footer className="ia-pie"><span>Procesamiento local · tus archivos permanecen en este equipo</span>{datos && <span>Páginas consultadas: {datos.paginas_analizadas.join(', ')} de {datos.total_paginas_indexadas} indexadas</span>}</footer>
+    </div><footer className="ia-pie"><span>Local: tus archivos no salen de este equipo</span>{datos && <span>Leyó {datos.paginas_analizadas.length === 1 ? 'la página ' : 'las páginas '}{datos.paginas_analizadas.join(', ')}</span>}</footer>
   </section>;
 }
 
@@ -72,9 +103,9 @@ export function AsistenteArchivo({api,alAbrir}){
   const [pregunta,setPregunta]=useState('');const [enviada,setEnviada]=useState('');const [respuesta,setRespuesta]=useState(null);const [estado,setEstado]=useState(null);const [busy,setBusy]=useState(false);const [error,setError]=useState('');
   useEffect(()=>{api('/ia/estado').then(setEstado).catch(e=>setError(e.message));},[]);
   async function consultar(e){e.preventDefault();setBusy(true);setError('');setRespuesta(null);setEnviada(pregunta);try{setRespuesta(await api('/ia/preguntar',enviar({pregunta})));}catch(e){setError(e.message);}finally{setBusy(false);}}
-  return <div className="ia-archivo"><div className="ia-hero"><span className="ia-emblema"><Estrella/></span><span className="ia-eyebrow">TU ARCHIVO, MÁS CERCA</span><h1>Encuentra respuestas<br/>en tus documentos.</h1><p>Consulta el archivo aprobado con tus propias palabras. Cada respuesta incluye su fuente.</p><span className="ia-disponible lista">Asistente local de Gerencia</span></div>
+  return <div className="ia-archivo"><div className="ia-hero"><span className="ia-emblema"><Estrella/></span><span className="ia-eyebrow">TU ARCHIVO, MÁS CERCA</span><h1>Encuentra respuestas<br/>en tus documentos.</h1><p>Consulta el archivo aprobado con tus propias palabras. Cada respuesta incluye su fuente.</p><span className={'ia-disponible '+(estado?.disponible?'lista':'')} role="status">{!estado ? 'Comprobando el asistente…' : estado.disponible ? 'Asistente local · disponible' : estado.habilitada === false ? 'Asistente desactivado' : 'Asistente no disponible'}</span></div>
     <section className="ia-consulta panel"><form onSubmit={consultar}><label htmlFor="pregunta-archivo">¿Qué necesitas encontrar?</label><textarea id="pregunta-archivo" value={pregunta} onChange={e=>setPregunta(e.target.value)} placeholder="Por ejemplo: ¿qué documentos solicitan certificación presupuestal?" minLength={5} maxLength={700} required rows={3}/><div className="fila"><small>Busca en documentos aprobados. La IA no modifica el archivo.</small><button className="ia-boton" disabled={busy||!estado?.disponible}><Estrella/>{busy?'Consultando el archivo…':'Consultar archivo'}</button></div></form><div className="ia-ejemplos">{['Documentos sobre mantenimiento de equipos','Solicitudes de certificación presupuestal','¿Qué documentos tratan sobre contratación de personal?'].map(p=><button type="button" key={p} onClick={()=>setPregunta(p)}>{p}</button>)}</div></section>
     {estado && !estado.disponible && <p className="ia-nota">{estado.mensaje}</p>}{error && <p role="alert" className="error">{error}</p>}{busy && <div className="ia-leyendo" role="status"><span className="ia-orbita"/><div><strong>Relacionando tu consulta con las fuentes</strong><p>La primera consulta puede tardar mientras se carga el modelo local.</p></div></div>}
-    {respuesta && <section className="panel"><div className="ia-intro"><strong>{enviada}</strong><span>{respuesta.documentos_consultados||0} documentos consultados · respuesta generada por IA</span></div><Respuesta datos={respuesta} alFuente={(pagina,id)=>alAbrir(id,pagina)}/><p className="suave">Confirma el contenido en las páginas citadas antes de tomar una decisión.</p></section>}
+    {respuesta && <section className="panel"><div className="ia-intro"><strong>{enviada}</strong><span>{plural(respuesta.documentos_consultados||0, 'documento consultado', 'documentos consultados')} · respuesta generada por IA</span></div><Respuesta datos={respuesta} alFuente={(pagina,id)=>alAbrir(id,pagina)}/><p className="suave">Confirma el contenido en las páginas citadas antes de tomar una decisión.</p></section>}
   </div>;
 }

@@ -9,4 +9,4 @@ WORKDIR /app/backend
 RUN mkdir -p /app/backend/data && chown -R 10001:10001 /app/backend/data
 ENV ARCHIVO_DATA=/app/backend/data
 USER 10001
-CMD ["sh", "-c", "exec uvicorn app:app --host 0.0.0.0 --port ${PORT:-8001}"]
+CMD ["sh", "-c", "exec uvicorn app:app --host 0.0.0.0 --port ${PORT:-8001} --no-server-header"]

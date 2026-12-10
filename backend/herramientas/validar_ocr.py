@@ -1,4 +1,8 @@
 """Compara OCR real con fichas aprobadas, sin modificar documentos ni enviar datos fuera."""
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))  # módulos del backend
+
 import argparse
 import json
 import re
@@ -23,7 +27,7 @@ def validar(muestra, destino):
     for fila in filas:
         documento=json.loads(fila['datos'])
         esperado=documento['ficha']
-        pdf=Path(__file__).parent/'data'/'pdf'/fila['id']
+        pdf=Path(__file__).resolve().parent.parent/'data'/'pdf'/fila['id']
         try:
             detectado,evidencia,paginas,avisos=leer_pdf(pdf.read_bytes())
             completar_desde_archivo(detectado,evidencia,documento['original'],documento['origen'],paginas)
@@ -47,6 +51,6 @@ def validar(muestra, destino):
 
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('--muestra',type=int,default=5);p.add_argument('--salida',type=Path,default=Path(__file__).parent/'data'/'validacion-ocr.json');a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--muestra',type=int,default=5);p.add_argument('--salida',type=Path,default=Path(__file__).resolve().parent.parent/'data'/'validacion-ocr.json');a=p.parse_args()
     if not 1<=a.muestra<=100: p.error('La muestra debe estar entre 1 y 100.')
     validar(a.muestra,a.salida)
