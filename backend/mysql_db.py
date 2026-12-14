@@ -8,6 +8,23 @@ from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).with_name('.env'))
 
+# Cada conexión sin opciones SSL (modo «preferido») creaba su propio contexto TLS y volvía a cargar los
+# certificados de Windows: ~40 ms en cada consulta. El contexto es el mismo siempre, así que se reutiliza.
+_crear_contexto_ssl = pymysql.connections.Connection._create_ssl_ctx
+_contexto_ssl = None
+
+
+def _contexto_ssl_reutilizado(self, opciones):
+    global _contexto_ssl
+    if opciones == {}:
+        if _contexto_ssl is None:
+            _contexto_ssl = _crear_contexto_ssl(self, opciones)
+        return _contexto_ssl
+    return _crear_contexto_ssl(self, opciones)
+
+
+pymysql.connections.Connection._create_ssl_ctx = _contexto_ssl_reutilizado
+
 
 def mensaje_mysql(error):
     codigo=error.args[0] if error.args else None
@@ -20,17 +37,22 @@ def mensaje_mysql(error):
     return 'No se pudo completar la operación en MySQL. Comprueba el servidor y el esquema de la base.'
 
 
-@contextmanager
-def conexion(base=True, nombre=None, streaming=False):
-    db = pymysql.connect(
+def conectar(base=True, nombre=None, streaming=False, autocommit=False):
+    """Conexión suelta (la cierra quien la abre). Para el uso normal, `conexion()`."""
+    return pymysql.connect(
         host=os.getenv('MYSQL_HOST', '127.0.0.1'),
         port=int(os.getenv('MYSQL_PORT', '3306')),
         user=os.getenv('MYSQL_USER', 'root'),
         password=os.getenv('MYSQL_PASSWORD', ''),
         database=(nombre or os.getenv('MYSQL_DATABASE', 'sgd_tamburco')) if base else None,
         charset='utf8mb4', cursorclass=pymysql.cursors.SSDictCursor if streaming else pymysql.cursors.DictCursor,
-        connect_timeout=8, read_timeout=30, write_timeout=30,
+        connect_timeout=8, read_timeout=30, write_timeout=30, autocommit=autocommit,
     )
+
+
+@contextmanager
+def conexion(base=True, nombre=None, streaming=False):
+    db = conectar(base, nombre, streaming)
     try:
         with db.cursor() as cursor:
             yield cursor

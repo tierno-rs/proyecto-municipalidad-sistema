@@ -1,0 +1,79 @@
+# Archivo Digital de Gerencia en un servidor Linux (VM o VPS) con Docker.
+#   1. Copia .env.produccion.example a .env.produccion y completa las claves y el dominio.
+#   2. docker compose --env-file .env.produccion up -d --build
+#   3. Con IA local (necesita ~12 GB de RAM o una GPU):  agrega  --profile ia  al comando anterior.
+# Los datos quedan en volúmenes de Docker: base_datos (MySQL), archivo_datos (PDF y cola) y respaldos.
+
+services:
+  db:
+    image: mariadb:11.4
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: ${MYSQL_DATABASE:-sgd_tamburco}
+      MARIADB_USER: ${MYSQL_USER:-archivo_app}
+      MARIADB_PASSWORD: ${MYSQL_PASSWORD:?Falta MYSQL_PASSWORD en .env.produccion}
+      MARIADB_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Falta MYSQL_ROOT_PASSWORD en .env.produccion}
+      TZ: America/Lima
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci", "--max-allowed-packet=256M"]
+    volumes:
+      - base_datos:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  app:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: .env.produccion
+    environment:
+      MYSQL_HOST: db
+      MYSQL_PORT: "3306"
+      ARCHIVO_DATA: /datos
+      ARCHIVO_RESPALDOS: /respaldos
+      ARCHIVO_PROXY: "1"
+      ARCHIVO_COOKIE_SECURE: "1"
+      ARCHIVO_ORIGENES: https://${DOMINIO:?Falta DOMINIO en .env.produccion}
+      IA_URL: http://ia:11434
+    volumes:
+      - archivo_datos:/datos
+      - respaldos:/respaldos
+    # Sin puerto publicado: solo Caddy (HTTPS) llega al sistema.
+
+  https:
+    image: caddy:2.8
+    restart: unless-stopped
+    depends_on: [app]
+    environment:
+      DOMINIO: ${DOMINIO}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_datos:/data
+      - caddy_config:/config
+
+  # IA local opcional (Ollama). Tras el primer arranque, descarga los modelos:
+  #   docker compose exec ia ollama pull qwen2.5vl:7b
+  #   docker compose exec ia ollama pull gemma3:4b
+  ia:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    profiles: ["ia"]
+    volumes:
+      - ia_modelos:/root/.ollama
+
+volumes:
+  base_datos:
+  archivo_datos:
+  respaldos:
+  caddy_datos:
+  caddy_config:
+  ia_modelos:

@@ -6,11 +6,16 @@ import re
 from statistics import median
 
 
+LEMA = re.compile(r'^\W*(?:A[ñn]o\s+del?\b|Gesti[oó]n\s+20|C[uao]n[ae]\s+de\s+la\b|.*(?:Micaela|Bastidas|Hero[ií]na)|MUNICIPALIDAD\s+(?:DISTRITAL|PROVINCIAL)\s+DE\s+\w+\W*$)', re.I)
+
+
 def elegir_titulo(lineas, alto):
     lineas = sorted(lineas, key=lambda l: (l['y'], l['x']))
     candidatas = [l for l in lineas if .025 * alto < l['y'] < .50 * alto
                   and len(re.findall(r'[^\W\d_]+', l['texto'])) >= 3 and len(l['texto']) >= 15
-                  and not re.search(r'^(?:abstract|resumen|purpose|objetivo|keywords|palabras clave|doi|https?://|www\.|copyright|issn)\b', l['texto'], re.I)]
+                  and not re.search(r'^(?:abstract|resumen|purpose|objetivo|keywords|palabras clave|doi|https?://|www\.|copyright|issn)\b', l['texto'], re.I)
+                  # El lema del año («Año de la Unidad, la Paz y el Desarrollo») y el membrete no son el título.
+                  and not LEMA.search(l['texto'])]
     if not candidatas:
         return None
     mayor = max(l['tamano'] for l in candidatas)

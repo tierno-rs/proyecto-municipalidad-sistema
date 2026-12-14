@@ -4,3 +4,11 @@
 backend/data
 frontend/node_modules
 .git
+frontend/dist
+frontend/playwright-report
+frontend/test-results
+frontend/e2e
+tmp
+**/*.log
+.env*
+migracion

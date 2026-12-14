@@ -107,6 +107,56 @@ def transcribir_linea_fecha(imagen_png_base64):
                    INSTRUCCION_LINEA_FECHA, LineaFecha, imagen_png_base64, modelo_ocr()).linea
 
 
+INSTRUCCION_FECHA_ACTA=('Transcribe literalmente la frase que dice cuándo se realizó o se firmó este documento, por ejemplo '
+    '"Siendo las ... horas del día ... de ... del ...", "en la ciudad de Tamburco, al ... de ... del ..." o "Abancay ... de ... del ...". '
+    'Incluye lo escrito a mano. No transcribas fechas de sellos de recepción ni fechas citadas de otros documentos '
+    '(resoluciones, leyes, oficios). Si no hay esa frase, responde exactamente NINGUNA. No completes ni adivines.')
+
+
+def transcribir_fecha_acta(imagen_png_base64):
+    """Frase de lugar y fecha de un acta o constancia, leída por el modelo visual local; lectura decide si vale."""
+    return generar('Eres un transcriptor exacto de documentos escaneados. No inventes texto.',
+                   INSTRUCCION_FECHA_ACTA, LineaFecha, imagen_png_base64, modelo_ocr()).linea
+
+
+INSTRUCCION_CODIGO=('Transcribe literalmente la línea con el código del documento, que empieza con su tipo y "N°" '
+    '(por ejemplo "MEMORANDO N° 0065 - 2023 - MDT/GM" u "OFICIO N° 030-2023-MDT/GM"). Copia cada dígito tal como se ve. '
+    'Si no hay esa línea, responde exactamente NINGUNA. No completes ni adivines.')
+
+
+def transcribir_codigo(imagen_png_base64):
+    """Línea del código del documento leída por el modelo visual local (desempate con el nombre del PDF)."""
+    return generar('Eres un transcriptor exacto de documentos escaneados. No inventes texto.',
+                   INSTRUCCION_CODIGO, LineaFecha, imagen_png_base64, modelo_ocr()).linea
+
+
+class FormularioSolicitud(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    solicito:str=Field(max_length=300)
+    nombre_solicitante:str=Field(max_length=120)
+    dni:str=Field(max_length=20)
+    fecha_escrita:str=Field(max_length=120)
+    sello_alcaldia_fecha:str=Field(max_length=40)
+    sello_alcaldia_registro:str=Field(max_length=40)
+    sello_gerencia_fecha:str=Field(max_length=40)
+    sello_gerencia_ref:str=Field(max_length=40)
+
+
+INSTRUCCION_FORMULARIO=('Es una solicitud municipal (formulario impreso llenado a mano, o carta). Transcribe literalmente lo escrito '
+    'en cada campo: solicito (lo que sigue a "SOLICITO:"), nombre_solicitante (lo que sigue a "Yo"; si no hay "Yo", el nombre de quien firma la carta), dni (lo que sigue a "DNI N°"), '
+    'fecha_escrita (la línea completa "Tamburco ... de ... del ..."), sello_alcaldia_fecha y sello_alcaldia_registro '
+    '(sello RECIBIDO de Alcaldía o de Mesa de Partes: su "Fecha:" y su número de registro o cargo), sello_gerencia_fecha y '
+    'sello_gerencia_ref (sello RECIBIDO de Gerencia Municipal: su fecha y su "Ref. N°"). '
+    'Si un campo no existe o no se lee con claridad, responde cadena vacía. No completes ni adivines.')
+
+
+def leer_formulario_solicitud(imagen_png_base64):
+    """Campos manuscritos de una solicitud leídos por el modelo visual local; lectura.validar_formulario
+    decide qué valores se pueden proponer (fecha contrastada con los sellos, DNI de 8 cifras…)."""
+    return generar('Eres un transcriptor exacto de documentos escaneados. No inventes texto.',
+                   INSTRUCCION_FORMULARIO, FormularioSolicitud, imagen_png_base64, modelo_ocr()).model_dump()
+
+
 def normal(texto):
     texto=''.join(c for c in unicodedata.normalize('NFKD',str(texto).casefold()) if not unicodedata.combining(c))
     return ' '.join(re.findall(r'\w+',texto))

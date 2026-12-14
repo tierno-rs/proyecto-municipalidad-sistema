@@ -14,3 +14,9 @@ tmp/
 
 frontend/playwright-report/
 frontend/test-results/
+
+# Configuración real del servidor (claves)
+.env.produccion
+
+# Copia para migrar a la nube (datos personales y PDF)
+migracion/

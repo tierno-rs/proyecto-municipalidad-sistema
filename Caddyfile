@@ -1,0 +1,16 @@
+# HTTPS automático (Let's Encrypt) para el dominio de DOMINIO en .env.produccion.
+# El dominio debe apuntar (registro DNS A) a la IP pública del servidor, con los puertos 80 y 443 abiertos.
+{$DOMINIO} {
+	encode gzip
+	# Cargas de PDF escaneados grandes.
+	request_body {
+		max_size 300MB
+	}
+	reverse_proxy app:8001 {
+		# El OCR de un PDF largo puede tardar.
+		transport http {
+			read_timeout 10m
+			write_timeout 10m
+		}
+	}
+}

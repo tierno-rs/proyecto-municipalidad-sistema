@@ -279,6 +279,120 @@ class GestionTest(unittest.TestCase):
         with patch.object(sistema,'huella_codigo',return_value=sistema.HUELLA_AL_ARRANCAR+60):
             self.assertTrue(self.clientes['admin'].get('/api/sesion').json()['reinicio_pendiente'])
 
+    def test_03d_anio_con_digito_doblado_y_anio_minimo(self):
+        # «013- 20123»: el OCR dobló un dígito. No es 2012; vale el año del nombre del archivo.
+        pagina = 'CARTA MÚLTIPLE N? 013- 20123 - MOT/GM. PEA\nMUNICIPALIDAD DISTRITAL DE TAMBURCO\nFECHA :Tamburco, 01 de junio del 2023\n'
+        ficha, evidencia = sugerir([pagina])
+        self.assertNotEqual(ficha.get('anio'), 2012)
+        ficha, evidencia = completar_desde_archivo(ficha, evidencia, 'CARTA MULTIPLE Nª 013-2023-GM-MDT.pdf', 'CARTA MULTIPLE Nª 013-2023-GM-MDT.pdf')
+        self.assertEqual((ficha['numero'], ficha['anio']), ('013', 2023))
+        # Un año anterior al archivo (2023) no se puede guardar.
+        doc = self.cargar('anio-2012')
+        r = self.aprobar(doc, anio=2012, fecha='2012-06-01', numero='4321')
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertIn('2023', r.text)
+        self.assertEqual(self.clientes['admin'].get('/api/sesion').json()['anio_minimo'], 2023)
+
+    def test_03f_contratos_certificados_y_pedidos(self):
+        # Contrato: el título manda; la Resolución de Alcaldía citada al delegar firma no es el código.
+        contrato = ('CONTRATO DE BIENES N?*01- 2023-GM-MDT.\n\nConste por el presente documento, la contratación de ADQUISICIÓN DE\n'
+                    'CONCRETO PREMEZCLADO, que celebra de una parte la MUNICIPALIDAD DISTRITAL DE TAMBURCO, quien delega la\n'
+                    'facultad al C.P.C.C. FIDENCIO CHOQUE DURAND, en su calidad de Gerente Municipal, mediante\n'
+                    'Resolución de Alcaldía N*002-2023-MDT/AL, quien en adelante se le\n'
+                    'denominara “LA ENTIDAD”, y de otra parte; GRUPO MURILLO E./.R.LTDA, “ss con RUC N* 20526944934\n'
+                    'partes lo firman por duplicado en señal de conformidad en la ciudad de Tamburco\nal 05 de Mayo del 2023.\n')
+        ficha, ev = sugerir([contrato])
+        completar_desde_archivo(ficha, ev, 'CONTRATO DE BIENES N° 01-2023-GM-MDT.pdf', 'CONTRATOS/BIENES/CONTRATO DE BIENES N° 01-2023-GM-MDT.pdf', [contrato])
+        self.assertEqual((ficha['tipo'], ficha['numero'], ficha['siglas']), ('Contrato', '01', 'GM-MDT'))
+        self.assertEqual(ficha['destinatario'], 'GRUPO MURILLO E.I.R.LTDA')
+        self.assertEqual(ficha['fecha'], '2023-05-05')
+        self.assertTrue(ficha['asunto'].startswith('ADQUISICIÓN DE CONCRETO'))
+        # Certificado domiciliario en una carpeta mal escrita; el informe policial citado no es el código.
+        cert = ('INFORME N*51-2023-HAH/PM/MDT, POLICÍA MUNICIPAL DE LA\nCERTIFICADO DOMICILIARIO\n'
+                'GERENCIA MUNICIPAL DE LA MUNICIPALIDAD DISTRITAL DE TAMBURCO QUE SUSCRIBE CERTIFICA QUE:\n'
+                'ELSR. HILTON ROMÁN SÁNCHEZ IDENTIFICADO CON DNI N* 41986221, TIENE SU\n'
+                'DOMICILIO LEGAL EN LA URB. NUEVA RIOJA LOTE 33 DEL DISTRITO DE TAMBURCO\nTAMBURCO, 22 DE DICIEMBRE DEL 2023\n')
+        ficha, ev = sugerir([cert])
+        completar_desde_archivo(ficha, ev, 'CERTIFICADO DOMICILIARIO N° 64.pdf', 'CERTIFICADO DOMICILIAIO EMITIDO/CERTIFICADO DOMICILIARIO N° 64.pdf', [cert])
+        self.assertEqual((ficha['tipo'], ficha['numero'], ficha['anio']), ('Certificado domiciliario', '64', 2023))
+        self.assertFalse(ficha.get('siglas'))
+        self.assertEqual(ficha['remitente'], 'Gerencia Municipal - Municipalidad Distrital de Tamburco')
+        self.assertEqual(ficha['destinatario'], 'HILTON ROMÁN SÁNCHEZ')
+        self.assertIn('LA URB. NUEVA RIOJA LOTE 33', ficha['asunto'])
+        # Pedido del SIGA sin número en el título y con la primera letra cortada.
+        pedido = ('istema Integrado de Gestión Administrativa\r\n\u00f3dulo de Logística\r\nPEDIDO DE SERVICIO N?\r\n'
+                  'Dirección Solicitante: GERENCIA MUNICIPAL RECIBIDO\r\nFecha : 30/03/2023\r\nMotivo\r\n\r\n'
+                  '+ SERVICIOS DE UN ASISTENTE ADMINISTRATIVO PARA ALCALDIA\r\n')
+        ficha, ev = sugerir([pedido])
+        completar_desde_archivo(ficha, ev, 'PEDIDO DE SERVICIO N° 000282.pdf', 'PEDIDOS DE SERVICIOS/PEDIDO DE SERVICIO N° 000282.pdf', [pedido])
+        self.assertEqual((ficha['numero'], ficha['anio'], ficha['fecha']), ('0282', 2023, '2023-03-30'))
+        self.assertEqual(ficha['asunto'], 'Pedido de servicio N° 282: SERVICIOS DE UN ASISTENTE ADMINISTRATIVO PARA ALCALDIA')
+        self.assertEqual(ficha['remitente'], 'Gerencia Municipal - Municipalidad Distrital de Tamburco')
+        self.assertEqual(ficha['destinatario'], 'Unidad de Logística - Municipalidad Distrital de Tamburco')
+        self.assertEqual(ficha['movimiento'], 'Emitido')
+        # «07 de diciembre del 20123»: el año de la fecha es el del código.
+        conf = 'CONFORMIDAD DE SERVICIOS N* 096-2023-MDT/GM\nTamburco, 07 de diciembre del 20123.\nPARA + LIC. ROGER ARCOS BAUTISTA\n'
+        ficha, ev = sugerir([conf])
+        completar_desde_archivo(ficha, ev, 'CONFORMIDAD DE SERVICIO N° 096-2023-MDT-GM.pdf', 'CONFORMIDAD DE SERVICIOS/CONFORMIDAD DE SERVICIO N° 096-2023-MDT-GM.pdf', [conf])
+        self.assertEqual(ficha['fecha'], '2023-12-07')
+        self.assertIn('ROGER ARCOS BAUTISTA', ficha['destinatario'])
+
+    def test_03g_terminos_de_referencia_y_lema(self):
+        from titulos import elegir_titulo
+        # El lema del año, aunque sea la línea más grande, no es el título del documento.
+        lineas = [{'texto': '"Año de la Unidad, la Paz Y el Desarrollo"', 'x': 10, 'y': 100, 'tamano': 40},
+                  {'texto': 'texto del cuerpo del documento aquí', 'x': 10, 'y': 900, 'tamano': 20}]
+        self.assertIsNone(elegir_titulo(lineas, 3000))
+        tdr = ('Gestión 2023- 2026\n“Año de la Unidad. la Paz Y el Desarrollo"\nTÉRMINOS DE REFERENCIA POR SERVICIOS DE TERCEROS\n'
+               'Órgano o Unidad Orgánica que | SUB GERENCIA DE OBRA Y DESARROLLO URBANO RURAL\nRequiere\n'
+               'Correlativo de meta 060-2023\nContratación de los servicios de un SUPERVISOR de actividades:\n'
+               'e “LIMPIEZA Y MANTENIMIENTO DE LA FAJA MARGINAL DEL RIO”\n')
+        ficha, ev = sugerir([tdr])
+        ev['titulo_documento'] = {'linea': '“Año de la Unidad. la Paz Y el Desarrollo"'}
+        completar_desde_archivo(ficha, ev, 'TERMINO DE REFERENICA 01.pdf', 'CONTRATOS/LOCACION SERVICIOS/TERMINO DE REFERENICA 01.pdf', [tdr])
+        self.assertEqual((ficha['tipo'], ficha['numero'], ficha['anio'], ficha['movimiento']), ('Término de referencia', '060', 2023, 'Recibido'))
+        self.assertTrue(ev['numero']['requiere_revision'])
+        self.assertNotIn('titulo_documento', ev)
+        self.assertEqual(ficha['asunto'], 'Términos de referencia para la contratación de SUPERVISOR: LIMPIEZA Y MANTENIMIENTO DE LA FAJA MARGINAL DEL RIO')
+        self.assertTrue(ficha['remitente'].startswith('Sub Gerencia de Obra'))
+        # Sin fecha escrita: la ficha lo explica en lugar de dejar el campo sin motivo.
+        self.assertNotIn('fecha', ficha)
+        self.assertTrue(ev['fecha']['no_identificado'])
+        self.assertIn('no tiene fecha escrita', ev['fecha']['linea'])
+        # El tiempo de lectura crece con las páginas (un TDR de 14 páginas quedaba leído hasta la 6.ª).
+        import lectura
+        self.assertGreaterEqual(lectura.MAX_SEGUNDOS_LECTURA + lectura.SEGUNDOS_POR_PAGINA * 13, 14 * 9)
+
+    def test_03h_fechas_con_letras_y_firma_con_sello(self):
+        import re
+        from lectura import FECHA_FIRMA, _plano
+        # Letra condensada: «Z4 de julio del ZUZa» es 24/07 del año del código (último dígito ilegible).
+        conf = 'CONFORMIDAD DE SERVICIOS N* 046-2073-MDT/EM\nTamburco, Z4 de julio del ZUZa.\nPARA : CPC. FIDENCIO CHOQUE DURAND\n'
+        ficha, ev = sugerir([conf])
+        completar_desde_archivo(ficha, ev, 'CONFORMIDAD DE SERVICIO N° 046-2023-MDT-GM.pdf', 'CONFORMIDAD DE SERVICIOS/CONFORMIDAD DE SERVICIO N° 046-2023-MDT-GM.pdf', [conf])
+        self.assertEqual(ficha['fecha'], '2023-07-24')
+        self.assertTrue(ev['fecha']['requiere_revision'])
+        # Un año legible distinto del código no se cambia («Z0Z4» es 2024, no 2023).
+        otra = conf.replace('ZUZa', 'Z0Z4')
+        ficha, ev = sugerir([otra])
+        completar_desde_archivo(ficha, ev, 'CONFORMIDAD DE SERVICIO N° 046-2023-MDT-GM.pdf', 'CONFORMIDAD DE SERVICIOS/CONFORMIDAD DE SERVICIO N° 046-2023-MDT-GM.pdf', [otra])
+        self.assertNotEqual(ficha.get('fecha'), '2023-07-24')
+        # Sello sobre la línea de firma del contrato.
+        linea = _plano('Se suscribe el presente documento en señal de conformidad, en dos (03) ejemplares, a los 7 S mnprafio |\ndías del mes de junio del año 2023.')
+        self.assertEqual(re.search(FECHA_FIRMA, linea, re.I).groups(), ('7', 'junio', '2023'))
+
+    def test_03e_codigo_del_acuerdo_y_no_del_informe_citado(self):
+        # El OCR partió «0114» y leyó el «°» como comillas; el cuerpo cita un Informe al inicio de línea.
+        pagina = ('Gestión 2023- 2026\nACUERDO DE CONCEJO N“01 14-2023-MDT/CM.\nTamburco, 17 de noviembre de 2023.\n'
+                  'POR CUANTO EL ALCALDE DE LA MUNICIPALIDAD DISTRITAL DE TAMBURCO\nVISTO:\n'
+                  'Que, en la Estación de Orden del Día, el Alcalde hace referencia el\n'
+                  'Informe N*856-2023-MNC-SGDESC-MDT de fecha 09 de noviembre del 2023,\n')
+        ficha, _ = sugerir([pagina])
+        self.assertEqual((ficha['tipo'], ficha['numero'], ficha['anio']), ('Acuerdo', '0114', 2023))
+        # Sin encabezado legible, un documento citado en el cuerpo tampoco se toma como código.
+        ficha, _ = sugerir([pagina.replace('ACUERDO DE CONCEJO N“01 14-2023-MDT/CM.', 'ACUERDO DE CONCEJO ilegible')])
+        self.assertNotEqual(ficha.get('numero'), '856')
+
     def test_03f_asunto_acuerdo_no_confundir_considerandos(self):
         from lectura import completar_desde_archivo
         paginas=['ACUERDO N° 003-2026-MDT-CM\nConsiderando el artículo primero del acuerdo anterior y otras normas.\nACUERDA:\nARTÍCULO PRIMERO.- RATIFICAR el acuerdo de concejo y establecer dos sesiones mensuales.\nARTÍCULO SEGUNDO.- Comunicar lo resuelto.']
@@ -398,6 +512,39 @@ class GestionTest(unittest.TestCase):
         with patch('app.leer_pdf',side_effect=lectura):
             procesar_uno(sistema.cargar)
         self.assertEqual(c.get(f'/api/lotes/{lote2}').json()['estado'],'completado')
+
+    def test_04a_cola_lee_varios_pdf_a_la_vez(self):
+        import threading, time
+        c = self.clientes['admin']
+        lote = c.post('/api/lotes', json={'nombre': 'Carga en paralelo'}).json()['id']
+        for i in range(3):
+            c.post(f'/api/lotes/{lote}/archivos', files={'archivo': (f'p{i}.pdf', pdf(f'paralelo{i}'), 'application/pdf')})
+        c.post(f'/api/lotes/{lote}/iniciar')
+        leidos, activos, maximo = [], [0], [0]
+        candado = threading.Lock()
+        def lectura_lenta(contenido):
+            with candado:
+                activos[0] += 1; maximo[0] = max(maximo[0], activos[0]); leidos.append(contenido)
+            time.sleep(1)
+            with candado:
+                activos[0] -= 1
+            ficha, evidencia, paginas, avisos = lectura(contenido)
+            # Mismo código en los tres: uno se archiva y los otros quedan pendientes, sin fallar.
+            return {**ficha, 'numero': '97531'}, evidencia, paginas, avisos
+        # La prueba mide el paralelismo de la cola: la IA local (relectura del código) queda fuera.
+        with patch('app.leer_pdf', side_effect=lectura_lenta), patch.dict(os.environ, {'ARCHIVO_AUTOAPROBAR': '1'}), \
+                patch('ia.transcribir_codigo', side_effect=RuntimeError('IA apagada en la prueba')):
+            hilos = [threading.Thread(target=procesar_uno, args=(sistema.cargar,)) for _ in range(3)]
+            inicio = time.monotonic()
+            for h in hilos: h.start()
+            for h in hilos: h.join()
+        self.assertEqual(len(leidos), 3)                 # ningún PDF se leyó dos veces
+        self.assertEqual(maximo[0], 3)                   # los tres a la vez
+        self.assertLess(time.monotonic() - inicio, 2.8)
+        detalle = c.get(f'/api/lotes/{lote}').json()
+        self.assertEqual((detalle['estado'], detalle['procesados'], detalle['fallidos']), ('completado', 3, 0), detalle)
+        estados = [c.get('/api/documentos/' + a['documento_id']).json()['estado'] for a in detalle['archivos']]
+        self.assertEqual(sorted(estados), ['aprobado', 'pendiente', 'pendiente'])
 
     def test_04b_envio_idempotente_y_movimientos(self):
         from uuid import uuid4
@@ -726,7 +873,7 @@ class GestionTest(unittest.TestCase):
         self.assertEqual(self.aprobar(doc,anio=2099,fecha=None).status_code,422)
         self.assertEqual(self.aprobar(doc,anio=2024,fecha='2099-01-01').status_code,422)
         self.assertEqual(self.clientes['admin'].post('/api/anios',json={'anio':maximo+1}).status_code,422)
-        self.assertEqual(self.clientes['registro'].post('/api/anios',json={'anio':2020}).status_code,403)
+        self.assertEqual(self.clientes['registro'].post('/api/anios',json={'anio':2025}).status_code,403)
         sesion=self.clientes['consulta'].get('/api/sesion').json()
         self.assertIn('Resolución',sesion['tipos']); self.assertNotIn('Resolucion',sesion['tipos']); self.assertNotIn('Otros',sesion['tipos'])
         self.assertEqual(sesion['anio_maximo'],maximo)

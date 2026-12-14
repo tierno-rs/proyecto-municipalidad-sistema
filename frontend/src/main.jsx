@@ -373,7 +373,7 @@ function ResultadosBusqueda({ docs, abrir, carpeta, servidor, alPagina, ocupado 
   </section>;
 }
 
-function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar, tipos = tiposPredeterminados, anioMaximo }) {
+function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar, tipos = tiposPredeterminados, anioMaximo, anioMinimo }) {
   const [ficha, setFicha] = useState({ siglas: '', fecha: '', remitente: '', destinatario: '', presentado_por: '', ubicacion_fisica: '', ...doc.ficha, ...doc._ia_aplicar });
   const [campo, setCampo] = useState('');
   const [busy, setBusy] = useState(false);
@@ -553,8 +553,8 @@ function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar, 
               <button type="button" onClick={()=>{setCampo('asunto');setPaginaIA(lectura.documento.evidencia.asunto?.pagina || 1);}}>Verificar asunto en el PDF</button>
               {!ficha.asunto && <button type="button" disabled={busy || lectura.estado==='leyendo'} onClick={()=>{editados.current.delete('asunto');setIntento(n=>n+1);}}>Volver a reconocer el asunto</button>}
             </div></> : key === 'destinatario' && (ficha.destinatario || '').includes('; ') ? <><textarea {...props} rows={Math.min(8, (ficha.destinatario || '').split('; ').length + 1)} maxLength={2000} /><small className="suave">{(ficha.destinatario || '').split('; ').length} destinatarios, separados por «; ».</small></> : choices ? <select {...props}><option value="">Seleccionar</option>{choices.map(value => <option key={value}>{value}</option>)}</select>
-            : <input {...props} type={key === 'fecha' ? 'date' : key === 'anio' ? 'number' : 'text'} min={key === 'anio' ? 1900 : undefined} max={key === 'anio' ? anioMaximo || new Date().getFullYear() + 1 : key === 'fecha' ? `${anioMaximo || new Date().getFullYear() + 1}-12-31` : undefined} step={key === 'anio' ? 1 : undefined} placeholder={key === 'anio' ? String(new Date().getFullYear()) : key === 'ubicacion_fisica' ? 'Indica estante, caja o archivador' : key === 'presentado_por' ? 'Solo si consta en el documento o cargo' : 'Sin dato legible en el documento'} pattern={key === 'numero' ? '[0-9]{1,8}(-[A-Za-z]{1,4})?' : undefined} />}
-          {['remitente','destinatario','presentado_por','ubicacion_fisica'].includes(key) && <small className="suave">{lectura.documento.evidencia[key] ? `Fuente: ${lectura.documento.evidencia[key].origen || 'Texto del PDF'} · Página ${lectura.documento.evidencia[key].pagina || 1}` : key === 'ubicacion_fisica' ? 'No consta en el PDF. Selecciona una ubicación del archivo físico.' : key === 'presentado_por' ? 'Solo se completa si el documento identifica expresamente al presentante.' : 'No se encontró una persona o dependencia identificable en el documento.'}</small>}
+            : <input {...props} type={key === 'fecha' ? 'date' : key === 'anio' ? 'number' : 'text'} min={key === 'anio' ? anioMinimo || 2023 : undefined} max={key === 'anio' ? anioMaximo || new Date().getFullYear() + 1 : key === 'fecha' ? `${anioMaximo || new Date().getFullYear() + 1}-12-31` : undefined} step={key === 'anio' ? 1 : undefined} placeholder={key === 'anio' ? String(new Date().getFullYear()) : key === 'ubicacion_fisica' ? 'Indica estante, caja o archivador' : key === 'presentado_por' ? 'Solo si consta en el documento o cargo' : 'Sin dato legible en el documento'} pattern={key === 'numero' ? '[0-9]{1,8}(-[A-Za-z]{1,4})?' : undefined} />}
+          {['fecha','remitente','destinatario','presentado_por','ubicacion_fisica'].includes(key) && <small className="suave">{lectura.documento.evidencia[key] ? (lectura.documento.evidencia[key].no_identificado ? lectura.documento.evidencia[key].linea : `Fuente: ${lectura.documento.evidencia[key].origen || 'Texto del PDF'} · Página ${lectura.documento.evidencia[key].pagina || 1}`) : key === 'fecha' ? 'No se encontró una fecha legible en el PDF. Complétala desde el cargo o el expediente, o déjala vacía.' : key === 'ubicacion_fisica' ? 'No consta en el PDF. Selecciona una ubicación del archivo físico.' : key === 'presentado_por' ? 'Solo se completa si el documento identifica expresamente al presentante.' : 'No se encontró una persona o dependencia identificable en el documento.'}</small>}
           {key === 'numero' && lectura.documento.evidencia.numero?.validacion === 'consenso_ocr' && <small className="suave">Encabezado comprobado con {lectura.documento.evidencia.numero.lecturas} lecturas OCR. Puedes contrastarlo seleccionando este campo.</small>}
           {key === 'movimiento' && <small className="suave">Respecto a Gerencia Municipal. {lectura.documento.evidencia.movimiento?.origen || 'Confirma quién emite y quién recibe.'}</small>}
         </label></React.Fragment>;
@@ -709,7 +709,7 @@ function App() {
     ...aniosGuardados,
     ...resumenArchivo.grupos.map(g=>g.anio).filter(anio => anio && anio <= anioActual + 1),
     ...Array.from({ length: Math.max(1, anioActual - 2023 + 1) }, (_, i) => 2023 + i),
-    ...[...docs, ...pendientes].map(doc => Number(doc.ficha?.anio)).filter(anio => Number.isInteger(anio) && anio >= 1900 && anio <= anioActual + 1),
+    ...[...docs, ...pendientes].map(doc => Number(doc.ficha?.anio)).filter(anio => Number.isInteger(anio) && anio >= 2023 && anio <= anioActual + 1),
   ])].sort((a, b) => b - a);
   const [resultados, setResultados] = useState(null);
   const [versionBusqueda, setVersionBusqueda] = useState(0);
@@ -721,6 +721,8 @@ function App() {
   const [revision, setRevision] = useState(null);
   // Fichas incompletas ya abiertas en esta ronda: al guardar se pasa a la siguiente que no se haya visto.
   const vistasIncompletas = useRef(new Set());
+  // Fichas archivadas en esta sesión: una recarga en segundo plano que llegue tarde no las vuelve a listar.
+  const archivadasSesion = useRef(new Set());
   const [visor, setVisor] = useState(null);
   const [lote, setLote] = useState([]);
   const [carga, setCarga] = useState({ id: 0, total: 0 });
@@ -791,7 +793,7 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
       api('/resumen'), api('/documentos?estado=pendiente'),
     ]);
     setDocs(aprobados.recientes); setResumenArchivo(aprobados);
-    setPendientes(porRevisar);
+    setPendientes(porRevisar.filter(item => !archivadasSesion.current.has(item.id)));
   }
   useEffect(() => {
     consultaActual.current?.abort();
@@ -1002,6 +1004,7 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
       method: doc.estado === 'aprobado' ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ficha),
     });
     setResultados(null);
+    archivadasSesion.current.add(guardado.id).add(doc.id);
     const restantes = pendientes.filter(item => item.id !== guardado.id && item.id !== doc.id);
     setPendientes(restantes);
     const siguiente = doc.estado !== 'aprobado' && restantes[0];
@@ -1035,8 +1038,8 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
         siguiente ? `. Continúa con el siguiente: quedan ${plural(restantes.length, 'documento')} por revisar.` :
         doc.estado !== 'aprobado' ? '. No quedan documentos por revisar.' : ''));
     setLote(prev => prev.map(item => item.documento?.id === guardado.id ? { ...item, documento: guardado } : item));
-    try { await recargar(); }
-    catch (err) { setError('El documento se aprobó. No se pudo actualizar el listado: ' + err.message); }
+    // El listado se actualiza en segundo plano: el botón queda libre en cuanto se archiva la ficha.
+    recargar().catch(err => setError('El documento se aprobó. No se pudo actualizar el listado: ' + err.message));
     if (doc.estado !== 'aprobado' && !siguiente) requestAnimationFrame(() => {
       const bandeja = document.querySelector('.espacio-carga .panel-pendientes');
       bandeja?.scrollIntoView({block:'start',behavior:'instant'});
@@ -1199,7 +1202,7 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
             setCreandoAnio(false); abrirCarpeta([String(resultado.anio)]);
           } catch (err) { setError(err.status === 404 ? 'Reinicia el backend para activar la opción Crear año.' : err.message); } finally { setGuardandoAnio(false); }
         }}>
-          <label>Nuevo año<input type="number" min="1900" max={sesion.anio_maximo || anioActual + 1} step="1" required value={nuevoAnio} onChange={e => setNuevoAnio(e.target.value)} disabled={guardandoAnio} /></label>
+          <label>Nuevo año<input type="number" min={sesion.anio_minimo || 2023} max={sesion.anio_maximo || anioActual + 1} step="1" required value={nuevoAnio} onChange={e => setNuevoAnio(e.target.value)} disabled={guardandoAnio} /></label>
           <div className="acciones"><button type="submit" disabled={guardandoAnio}>{guardandoAnio ? 'Guardando…' : 'Guardar'}</button><button type="button" disabled={guardandoAnio} onClick={() => setCreandoAnio(false)}>Cancelar</button></div>
         </form>}
       </div>
@@ -1240,7 +1243,7 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
           {revision.estado === 'pendiente' && pendientes.length > 0 && <p className="progreso-revision" role="status">
             <strong>{revisadosSesion > 0 ? `${plural(revisadosSesion, 'revisado')} en esta sesión · ` : ''}{plural(pendientes.length, 'pendiente')}</strong>
             <progress max={revisadosSesion + pendientes.length} value={revisadosSesion} aria-label="Avance de la revisión" /></p>}
-          <Revision key={revision.id} doc={revision} docs={docs} abrir={setVisor} tipos={tipos} anioMaximo={sesion.anio_maximo} puedeAprobar={puede('aprobar')} puedeEditarNombre={puede('cargar')} guardar={guardar} />
+          <Revision key={revision.id} doc={revision} docs={docs} abrir={setVisor} tipos={tipos} anioMaximo={sesion.anio_maximo} anioMinimo={sesion.anio_minimo} puedeAprobar={puede('aprobar')} puedeEditarNombre={puede('cargar')} guardar={guardar} />
         </>}
         <div className="espacio-carga" hidden={Boolean(revision)}>
           {procesando && progresoEnvio.total > 0 && <section className="panel progreso-envio" aria-label="Envío de documentos"><p role="status">Enviando archivos: {progresoEnvio.enviados} de {progresoEnvio.total}. Mantén esta página abierta hasta terminar el envío.</p><progress aria-label="PDF enviados al servidor" max={progresoEnvio.total} value={progresoEnvio.enviados} /></section>}

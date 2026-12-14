@@ -4,7 +4,11 @@ import os
 import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import Lock
+from threading import Lock, RLock
+
+# Las escrituras de fichas de este proceso van de a una: la cola lee varios PDF a la vez y, al guardarlos
+# juntos, MySQL detectaba bloqueos cruzados (personas, carpetas). Guardar tarda menos de un segundo.
+ESCRITURA = RLock()
 from pymysql import MySQLError
 
 from pymysql.err import IntegrityError
@@ -145,7 +149,7 @@ class MySQL:
         finally:
             ruta.unlink(missing_ok=True)
         try:
-            with conexion() as sql:
+            with ESCRITURA, conexion() as sql:
                 self.reservar_codigo(sql, doc)
                 sql.execute(
                     'INSERT INTO documentos (estado,nombre,tipo,numero,anio,movimiento,documento_principal,texto_busqueda,datos,id) '
@@ -162,7 +166,7 @@ class MySQL:
         return self.guardar(doc, 'pendiente', actor, motivo)
 
     def guardar(self, doc, estado, actor=None, motivo='', accion=None):
-        with conexion() as sql:
+        with ESCRITURA, conexion() as sql:
             self.reservar_codigo(sql, doc)
             sql.execute('SELECT estado,datos FROM documentos WHERE id=%s FOR UPDATE', (doc['id'],))
             actual = sql.fetchone()

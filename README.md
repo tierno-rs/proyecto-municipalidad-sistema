@@ -96,3 +96,7 @@ backend/.venv/Scripts/python.exe backend/e2e_ejecutar.py
 ```
 
 Las pruebas de integración y de navegador utilizan bases temporales independientes.
+
+## Asegurar la instalación
+
+Ejecuta una vez `asegurar_instalacion.ps1` (con MySQL encendido; como administrador si quieres que también ajuste el firewall). Crea el usuario MySQL `archivo_app` con la contraseña que elijas, mueve los respaldos cifrados a otro disco o USB y cierra MySQL, Apache y FileZilla a las redes públicas. Guarda una copia de `backend\.env` antes de cambiarlo. Después reinicia el backend.

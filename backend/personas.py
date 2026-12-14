@@ -7,6 +7,7 @@ conocido, se reemplaza por su forma correcta y se descarta lo que quedó del sel
 Lo que no se reconoce se deja como está: nunca se inventa un nombre.
 """
 import difflib
+import functools
 import re
 import unicodedata
 
@@ -34,6 +35,25 @@ FUNCIONARIOS = (
     ('EDWIN ANDRADE CHOQUENAYRA', 'ING.'),
     # Regidor 3: el OCR lee «GODO» como «6000», «8000» o «E000».
     ('GODO FREDO RAMOS PALOMINO', 'TEC.'),
+    # Gestión 2023-2026: alcalde y jefes que firman los informes de los primeros 100 días.
+    ('RAÚL SILVA CAMPOS', 'PROF.'),
+    ('MICHAEL VALVERDE ROJAS', 'CAP.'),
+    ('RICARDO HEINRICH PINTO YUPANQUI', 'ING.'),
+    ('MIGUEL ÁNGEL CUSI PEDRAZA', 'ING.'),
+    ('MARLENY NÚÑEZ CORRALES', 'ING.'),
+    ('MARÍA ASUNTA ZANABRIA BACA', 'ABOG.'),
+    ('LIGIA PATRICIA CHÁVEZ CÁRDENAS', 'ABOG.'),
+    ('WALDIR MAMANI VILLENA', 'ING.'),
+    ('YANETH FERRO PANIAGUA', 'LIC. ADM.'),
+    ('LUIS RAYME PAREJA', ''),
+    ('PABLO ORIHUELA RAMOS', 'ABOG.'),
+    ('CIRO ALBERTO OLIVERA MORALES', 'SS PNP(R)'),
+    ('ALEXANDER CABALLERO RAMÍREZ', 'ING.'),
+    ('HECTOR HUGO GUTIERREZ PUMA', 'ING.'),
+    ('JORGE ANIVAL TORRES GALLO', 'ING.'),
+    ('CRISTIAN MOISÉS CHANI SEQUEIROS', 'ABOG.'),
+    ('CARLOS ERNESTO SILVERA PASTOR', 'LIC.'),
+    ('EDISON RAMOS CARTOLIN', 'ING.'),
 )
 # Número de cada regidor (concejo 2023-2026), comprobado en las cartas múltiples. El OCR confunde
 # «REGIDOR 5» con «REGIDOR 3»: si se leyó un número, vale el del directorio.
@@ -66,12 +86,22 @@ CARGOS = (
     'JEFE DE LA UNIDAD DE CATASTRO',
     'ASESOR LEGAL EXTERNO',
     'RESPONSABLE DE ARCHIVO CENTRAL.',
+    'ALCALDE DE LA MUNICIPALIDAD DISTRITAL DE TAMBURCO',
+    'GERENTE MUNICIPAL',
+    'SUB GERENTE DE OBRAS, DESARROLLO URBANO Y RURAL',
+    'SUB GERENTE DE RECURSOS NATURALES Y GESTIÓN AMBIENTAL',
+    'SUB GERENTE DE DESARROLLO ECONÓMICO, SOCIAL Y CULTURAL',
+    'JEFE DE LA OFICINA DE DEFENSA CIVIL',
+    'JEFE DE LA UNIDAD DE RECURSOS HUMANOS',
+    'RESIDENTE DE OBRA',
+    'SUPERVISOR DE OBRA',
 )
 # Títulos que se conservan tal como se leyeron; cualquier otra cosa antes del nombre es ruido del OCR.
 TITULOS = {'CPC.': 'CPC.', 'CPCC.': 'CPCC.', 'LIC.': 'LIC.', 'LIC. ADM.': 'LIC. ADM.',
            'LIE. ADM.': 'LIC. ADM.', 'LIG. ADM.': 'LIC. ADM.', 'LIC, ADM.': 'LIC. ADM.', 'LIC. ADM,': 'LIC. ADM.',
            'ING.': 'ING.', 'ING,': 'ING.', 'ABOG.': 'ABOG.', 'ECON.': 'ECON.', 'SR.': 'SR.', 'SRA.': 'SRA.', 'SRTA.': 'SRTA.',
-           'TEC.': 'TEC.', 'TEC. ENF.': 'TEC. ENF.'}
+           'TEC.': 'TEC.', 'TEC. ENF.': 'TEC. ENF.', 'PROF.': 'PROF.', 'CAP.': 'CAP.', 'ABG.': 'ABOG.',
+           'SS PNP(R)': 'SS PNP(R)', 'BACH.': 'BACH.'}
 
 
 def _plano(texto):
@@ -90,7 +120,11 @@ def _buscar(parte, objetivo, minimo):
     for largo in {max(1, n - 1), n, n + 1}:
         for inicio in range(0, max(1, len(palabras) - largo + 1)):
             ventana = ' '.join(_palabras(' '.join(palabras[inicio:inicio + largo])))
-            parecido = difflib.SequenceMatcher(None, ventana, meta).ratio()
+            comparador = difflib.SequenceMatcher(None, ventana, meta)
+            # Cotas rápidas antes del cálculo exacto: descartan casi todas las ventanas sin calcular ratio().
+            if comparador.real_quick_ratio() < max(minimo, mejor[0]) or comparador.quick_ratio() < max(minimo, mejor[0]):
+                continue
+            parecido = comparador.ratio()
             if parecido > mejor[0]:
                 mejor = (parecido, inicio, inicio + largo)
     return mejor if mejor[0] >= minimo else None
@@ -104,6 +138,7 @@ def _titulo(antes, habitual):
     return habitual
 
 
+@functools.lru_cache(maxsize=8192)
 def normalizar_persona(valor):
     """«EPC. ZARAIN VILA BALON Fecha · JEFE DE LA UNIDAD DE LOGÍSTICA DE LA MOT.» →
     «CPC. ZARAIN VILA BALLON · JEFE DE LA UNIDAD DE LOGÍSTICA DE LA MDT.»"""
@@ -111,6 +146,11 @@ def normalizar_persona(valor):
     if not valor:
         return valor
     partes = [p.strip() for p in valor.split(' · ') if p.strip()]
+    # Letras del cargo mal leídas: «dete de la Unidad» (Jefe), «JEFE DELLA DIRECCIÓN» (DE LA).
+    partes = [re.sub(r'(?i)\bJEFE\s?DE\s?LA(?=\s)', lambda m: 'JEFE DE LA' if m[0].isupper() else 'Jefe de la', p) for p in partes]
+    partes = [re.sub(r'(?i)\bDE?LA\b(?=\s+(?:UNIDAD|DIRECCI|OFICINA|SUB|GERENCIA))', lambda m: 'DE LA' if m[0].isupper() else 'de la', p) for p in partes]
+    partes = [re.sub(r'(?i)\bDELLA\b', lambda m: 'DE LA' if m[0].isupper() else 'de la',
+                     re.sub(r'^[dDJj][eE][tT][eE]\b', lambda m: 'JEFE' if m[0].isupper() else 'Jefe', p)) for p in partes]
     nombre, cargo, persona = None, None, None
     for parte in partes:
         if nombre is None:
@@ -127,12 +167,21 @@ def normalizar_persona(valor):
                         if (h := _buscar(parte, conocido, .86)) and h[1] <= 1]
             if hallados:
                 cargo = max(hallados, key=lambda par: par[0])[1]
-    if nombre is None and re.match(r'CPCC\b', _plano(valor)) and re.search(r'IDEN|CHOQ|DURAN', _plano(valor)):
+            elif re.match(r'(?:JEFE|DIRECTOR|SUB\s*GERENTE|GERENTE)\b', _plano(parte)):
+                # «JEFE DE LA DIRECCIÓN DE PLANEAN Y», «… PLANEAMIENTO PLACAS VU»: el inicio del cargo se leyó bien y
+                # el final se perdió en el sello. Vale el cargo conocido cuyo inicio (30 letras) coincide.
+                plano = _plano(parte)
+                parecidos = [(difflib.SequenceMatcher(None, plano[:30], _plano(c)[:30]).ratio(), c) for c in CARGOS]
+                mejor = max(parecidos, default=(0, None))
+                if mejor[0] >= .93 and sum(1 for r, _ in parecidos if r >= mejor[0] - .01) == 1:
+                    cargo = mejor[1]
+    if nombre is None and (re.match(r'CPCC\b', _plano(valor)) and re.search(r'IDEN|CHOQ|DURAN', _plano(valor))
+                           or re.match(r'C ?P ?C', _plano(valor)) and re.search(r'IDENC', _plano(valor)) and re.search(r'\bCHO', _plano(valor))):
         # La firma del Gerente Municipal suele leerse a medias («CPCC. Fidencio Choqu», «CPCC. Eidenclo …»):
         # es el único CPCC. que firma estos documentos.
         nombre = 'CPCC. Fidencio Choque Durand'
     if nombre is None:
-        return valor
+        return ' · '.join(partes)
     if cargo is None:
         # Un cargo que no está en la lista se conserva si se leyó limpio («JEFE DE DEFENSA CIVIL…»).
         for parte in partes[1:]:

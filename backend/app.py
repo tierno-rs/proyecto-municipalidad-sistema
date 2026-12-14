@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, Response, FileResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pypdf.errors import PdfReadError
 
-from lectura import TIPOS, buscar_faltantes, completar_desde_archivo, leer_pdf, normalizar, sugerir, tesseract_ejecutable, texto_ilegible
+from lectura import TIPOS, TIPOS_RECONOCIDOS, anio_minimo_archivo, buscar_faltantes, completar_desde_archivo, desempatar_numero, leer_pdf, normalizar, sugerir, tesseract_ejecutable, texto_ilegible
 from repositorio_mysql import MySQL, PDFNoEncontrado
 from mysql_db import conexion, mensaje_mysql
 from usuarios import identidad, ip_cliente, router as usuarios_router
@@ -79,8 +79,9 @@ def anio_maximo():
 
 
 def validar_anio(valor):
-    if not ANIO_MINIMO <= valor <= anio_maximo():
-        raise ValueError(f'El año debe estar entre {ANIO_MINIMO} y {anio_maximo()}.')
+    # El archivo empieza en ARCHIVO_ANIO_MINIMO (2023): un año anterior es un error de lectura o de escritura.
+    if not anio_minimo_archivo() <= valor <= anio_maximo():
+        raise ValueError(f'El año debe estar entre {anio_minimo_archivo()} y {anio_maximo()}.')
     return valor
 PERMISOS = {
     "consulta": {"leer"},
@@ -181,8 +182,9 @@ async def proteger_respuestas(request, siguiente):
     permitidos = {valor.strip() for valor in os.getenv('ARCHIVO_ORIGENES', predeterminados).split(',') if valor.strip()}
     if request.method not in ('GET', 'HEAD', 'OPTIONS') and origen not in permitidos:
         return JSONResponse(status_code=403, content={'detail':
-            'La dirección de esta página no está autorizada. Abre el sistema en '
-            'http://127.0.0.1:5173 o configura ARCHIVO_ORIGENES en backend/.env.'},
+            'La dirección de esta página no está autorizada. En el equipo local abre '
+            'http://127.0.0.1:5174; en el servidor, agrega la dirección pública (https://…) a '
+            'ARCHIVO_ORIGENES en la configuración.'},
             headers={'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'})
     respuesta = await siguiente(request)
     if request.url.path.startswith('/assets/') and respuesta.status_code == 200:
@@ -218,7 +220,10 @@ def resumen_archivo(usuario: Usuario):
         total=sql.fetchone()['total']
         sql.execute("SELECT anio,tipo,movimiento,COUNT(*) cantidad FROM documentos WHERE estado='aprobado' GROUP BY anio,tipo,movimiento")
         grupos=sql.fetchall()
-        sql.execute("SELECT JSON_REMOVE(d.datos,'$.paginas') datos FROM documentos d LEFT JOIN documento_metricas m ON m.documento_id=d.id WHERE d.estado='aprobado' ORDER BY m.aprobado DESC,d.id LIMIT 4")
+        # Primero los 4 id más recientes y después su JSON: así no se procesa el JSON de todo el archivo (~1,7 s).
+        sql.execute("SELECT JSON_REMOVE(d.datos,'$.paginas') datos FROM (SELECT d.id,m.aprobado FROM documentos d "
+                    "LEFT JOIN documento_metricas m ON m.documento_id=d.id WHERE d.estado='aprobado' "
+                    "ORDER BY m.aprobado DESC,d.id LIMIT 4) r JOIN documentos d ON d.id=r.id ORDER BY r.aprobado DESC,r.id")
         import json
         recientes=[ficha_publica(json.loads(f['datos'])) for f in sql.fetchall()]
     return {'aprobados':total,'grupos':grupos,'recientes':recientes}
@@ -302,7 +307,7 @@ HUELLA_AL_ARRANCAR = huella_codigo()
 @app.get("/api/sesion")
 def sesion(usuario: Usuario):
     return {"rol": usuario["rol"], "permisos": sorted(PERMISOS[usuario["rol"]]), "tipos": tipos_activos(),
-            "anio_maximo": anio_maximo(), "reinicio_pendiente": huella_codigo() > HUELLA_AL_ARRANCAR}
+            "anio_maximo": anio_maximo(), "anio_minimo": anio_minimo_archivo(), "reinicio_pendiente": huella_codigo() > HUELLA_AL_ARRANCAR}
 
 
 @app.post("/api/documentos")
@@ -337,14 +342,33 @@ def cargar(
         raise HTTPException(422, "El PDF está dañado, protegido o usa un formato que no se puede leer.") from error
     origen = ruta[:1000] or original
     completar_desde_archivo(sugerencia, evidencia, original, origen, paginas)
+    leido = sugerencia.get('numero')
+    revisado_ia = ia.habilitada() and desempatar_numero(
+        sugerencia, evidencia, original, lambda: contenido, ia.transcribir_codigo, paginas=paginas, origen=origen) is not None
+    if sugerencia.get('tipo') in TIPOS_RECONOCIDOS:
+        sugerencia['tipo'] = asegurar_tipo(sugerencia['tipo']) or sugerencia['tipo']
     doc = {
         "id": clave, "original": original, "origen": origen, "estado": "pendiente",
         "ficha": sugerencia, "evidencia": evidencia, "paginas": paginas, "avisos": avisos,
         "creado": ahora(), "creado_por": usuario["uid"],
+        # Ya se leyó con el OCR actual (y la IA desempató el número): abrir la ficha no repite ese trabajo.
+        "motor_ocr_version": 2,
+        **({"codigo_ia_revisado": leido or ''} if revisado_ia else {}),
     }
     if "aprobar" in PERMISOS[usuario["rol"]] and os.getenv('ARCHIVO_AUTOAPROBAR', '1') == '1':
         clasificar_automaticamente(doc, usuario, movimiento_lote)
-    if not repo.crear(doc, contenido):
+    try:
+        creado = repo.crear(doc, contenido)
+    except HTTPException as error:
+        # La cola lee varios PDF a la vez: si otro con el mismo código se archivó un instante antes,
+        # este queda pendiente de revisión en lugar de fallar.
+        if error.status_code != 409 or doc['estado'] != 'aprobado':
+            raise
+        for campo in ('aprobado', 'aprobado_por', 'carpeta', 'nombre'):
+            doc.pop(campo, None)
+        doc.update(estado='pendiente', motivo_revision=f'{error.detail} Revisa si este PDF es una copia, un anexo o tiene otro número.')
+        creado = repo.crear(doc, contenido)
+    if not creado:
         actual = buscar_documento(clave)
         if actual['estado'] == 'eliminado':
             raise HTTPException(409, 'Este PDF está en la papelera. Solicita al administrador que lo restaure; no necesitas volver a cargarlo.')
@@ -512,9 +536,24 @@ def preparar_pendiente(doc, releer=False):
             doc['evidencia']['titulo_documento'] = nueva_evidencia['titulo_documento']
         elif releer:
             doc['evidencia'].pop('titulo_documento', None)
-    ficha, evidencia = sugerir(paginas)
-    completar_desde_archivo(ficha, evidencia, doc["original"], doc["origen"], paginas, permitir_contexto=True)
-    if evidencia.get('tipo', {}).get('desde_carpeta') and ficha.get('tipo'):
+    previa = doc['evidencia'].get('numero') or {}
+    lectura = paginas
+    if previa.get('validacion') == 'leido_ia' and previa.get('linea') and doc['ficha'].get('numero'):
+        # La IA transcribió el código que el OCR leyó mal o no leyó: se relee con esa línea delante.
+        lectura = [previa['linea'] + '\n' + (paginas[0] if paginas else ''), *paginas[1:]]
+    ficha, evidencia = sugerir(lectura)
+    completar_desde_archivo(ficha, evidencia, doc["original"], doc["origen"], lectura, permitir_contexto=True)
+    if previa.get('validacion') in ('confirmado_ia', 'leido_ia') and doc['ficha'].get('numero'):
+        # La IA ya leyó este número: se reutiliza en vez de volver a consultarla en cada apertura (~12-25 s).
+        ficha['numero'], evidencia['numero'] = doc['ficha']['numero'], previa
+    elif ia.habilitada() and doc.get('codigo_ia_revisado') != (ficha.get('numero') or ''):
+        leido = ficha.get('numero') or ''
+        # Aunque la IA no decida, no se repite la consulta mientras el OCR lea el mismo número;
+        # si la IA estaba ocupada o apagada (None), se vuelve a intentar en la próxima apertura.
+        if desempatar_numero(ficha, evidencia, doc['original'], lambda: repo.pdf(doc['id']), ia.transcribir_codigo,
+                             paginas=paginas, origen=doc['origen']) is not None:
+            doc['codigo_ia_revisado'] = leido
+    if ficha.get('tipo') and (evidencia.get('tipo', {}).get('desde_carpeta') or ficha['tipo'] in TIPOS_RECONOCIDOS):
         # El nombre de la carpeta cargada se registra como tipo documental del catálogo.
         ficha['tipo'] = asegurar_tipo(ficha['tipo']) or ficha['tipo']
     if nuevas_pruebas and nuevas_pruebas.get('numero',{}).get('validacion') and not evidencia.get('numero',{}).get('corregido_por_nombre'):
@@ -750,7 +789,9 @@ def buscar_datos_faltantes(clave: str, usuario: Usuario, anio: int | None = Quer
     valores, evidencia = buscar_faltantes(
         ficha, doc.get('paginas') or [], lambda: repo.pdf(clave),
         buscar_destinatario=normalizar(ficha.get('tipo') or '') in TIPOS_CON_DESTINATARIO,
-        transcribir=ia.transcribir_linea_fecha if ia.habilitada() else None)
+        transcribir=ia.transcribir_linea_fecha if ia.habilitada() else None,
+        leer_formulario=ia.leer_formulario_solicitud if ia.habilitada() else None,
+        fecha_acta=ia.transcribir_fecha_acta if ia.habilitada() else None)
     return {'valores': valores, 'evidencia': evidencia,
             'siguen_faltando': datos_faltantes({**ficha, **valores}, doc)}
 
@@ -783,6 +824,18 @@ def historial(clave: str, usuario: Usuario):
         for campo in ('datos_anteriores', 'datos_nuevos'):
             fila[campo] = json.loads(fila[campo] or '{}')
     return filas
+
+
+@app.get('/api/vivo', include_in_schema=False)
+def vivo():
+    """Comprobación sin sesión para el servidor (Docker, balanceador): responde 200 solo si MySQL contesta.
+    No devuelve datos del archivo."""
+    try:
+        with conexion() as sql:
+            sql.execute('SELECT 1')
+    except MySQLError:
+        return JSONResponse(status_code=503, content={'estado': 'sin base de datos'})
+    return {'estado': 'disponible'}
 
 
 @app.get('/api/salud')

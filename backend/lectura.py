@@ -18,7 +18,11 @@ from pypdf import PdfReader
 
 TIPOS = ("Carta múltiple", "Carta", "Memorando múltiple", "Memorando", "Informe", "Oficio", "Resolución", "Acuerdo", "Contrato", "Otro")
 # Variantes escritas en los documentos y en los nombres de archivo (plural, sin tildes).
+# Informes con calificativo («INFORME TÉCNICO N° 003-2023…», «INFORME LEGAL N° 92-2023…»): son tipos propios del
+# archivo (la carpeta INFORME-LEGAL los separa), no un «Informe» más.
+TIPOS_CALIFICADOS = ("Informe técnico", "Informe legal", "Proveído")
 PATRON_TIPOS = "|".join(map(re.escape, (
+    "Informe técnico", "Informe tecnico", "Informe legal", "Proveído", "Proveido",
     "Cartas múltiples", "Cartas multiples", "Carta multiple", "Memorandos múltiples", "Memorando multiple",
     *TIPOS[:-1], "Memorándum múltiple", "Memorándum", "Memorandum", "Resolucion")))
 
@@ -27,12 +31,65 @@ def tipo_de_texto(texto):
     """«CARTAS MULTIPLES» → «Carta múltiple»; None si no es un tipo conocido."""
     clave = normalizar(texto).replace("memorandum", "memorando")
     clave = " ".join(re.sub(r"(?<=[a-z])s$", "", palabra) if len(palabra) > 4 else palabra for palabra in clave.split())
-    return next((valor for valor in TIPOS if normalizar(valor) == clave), None)
+    return next((valor for valor in (*TIPOS, *TIPOS_CALIFICADOS) if normalizar(valor) == clave), None)
+# «N°», «Nº», «N*», «N?», «Nro.», «N*:» y comillas: el OCR lee el «°» de muchas formas.
+MARCA_NUMERO = r"N(?:[ÚU]MERO|RO\.?|[.°ºoOª?*\s“”\"'`:_])*"
+# Siglas: «RR. HH - MDT» (punto y espacio) y «SEG CIU/MDT» (dos palabras antes de una barra) son una sola sigla.
+TOKEN_SIGLA = r"[\w.]+(?:(?:(?<=\.)\s+(?=[A-Z]{2})|\s(?=[A-Z]{2,4}\s*[-–—/|]))[A-Z][\w.]*)*"
 ENCABEZADO = re.compile(
-    rf"^\s*(?:FE\s+DE\s+ERRATAS\s*[:\-]?\s*)?({PATRON_TIPOS})(?:\s+DE\s+(?:ALCALD[IÍ]A|GERENCIA(?:\s+MUNICIPAL)?|CON[CS]EJO(?:\s+MUNICIPAL)?))?"
-    r"\s+N(?:[ÚU]MERO|[.°ºoOª?*\s])*\s*[:.]?\s*(\d{1,8}(?:-[A-Za-z]{1,4})?)\s*[-–]\s*((?:19|[2-9]\d)\d{2})"
-    r"((?:\s*[-–/]\s*[\w.]+)*)", re.I,
+    rf"^[\s_]*(?:FE\s+DE\s+ERRATAS\s*[:\-]?\s*)?({PATRON_TIPOS})(?:\s+DE\s+(?:ALCALD[IÍ]A|GERENCIA(?:\s+MUNICIPAL)?|CON[CS]EJO(?:\s+MUNICIPAL)?|BIENES|SERVICIOS?|LOCACI[OÓ]N\s+DE\s+SERVICIOS|CONSULTOR[IÍ]A|OBRAS?))?"
+    # «N“01 14-2023»: el OCR lee el «°» como comillas y parte el número con un espacio («01 14» es 0114).
+    # El año no puede seguir con otro dígito: «20123» (dígito doblado por el OCR) no es 2012.
+    # «CARTA 018-2023/DC-MDT/MVR»: a veces falta el «N°»; entonces el número va pegado al año.
+    rf"(?:[\s_]+{MARCA_NUMERO}[\s_]*[:.]?\s*|\s+(?=\d{{1,6}}\s*[-–—]\s*20\d\d))(\d{{1,8}}(?: \d{{1,4}})?(?:-[A-Za-z]{{1,4}}(?![A-Za-z]))?)\s*[-–—]\s*((?:19|[2-9]\d)\d{{2}})(?!\d)"
+    # Siglas pegadas al año («2023DC-MDT/MVR») o separadas por guion, barra o raya.
+    # «| RRPP-MDT»: la barra «/» leída como «|»; otro «|» suele ser el borde de un sello («| OA MONEIEAN |»).
+    rf"((?:[A-Za-z][\w.]*)?(?:(?:\s*[-–—/.]+\s*|\s*\|\s*(?=[A-Z]{{2,}}[-/]))(?-i:{TOKEN_SIGLA}))*)", re.I,
 )
+# «INFORME N° 087-EACH-RO-MDT-2023»: el año va al final de las siglas.
+ENCABEZADO_ANIO_FINAL = re.compile(
+    rf"^\s*({PATRON_TIPOS})\s+{MARCA_NUMERO}\s*[:.]?\s*(\d{{1,6}})\s*[-–—]\s*([A-Za-z][\w.]*(?:\s*[-–—/]\s*[A-Za-z][\w.]*)*)"
+    r"\s*[-–—/]\s*((?:20)\d{2})(?!\d)\.?\s*$", re.I)
+# «INFORME N° 249-MDT/ULBP/RAB»: sin año; se toma el de la fecha del documento.
+ENCABEZADO_SIN_ANIO = re.compile(
+    rf"^\s*({PATRON_TIPOS})\s+{MARCA_NUMERO}\s*[:.]?\s*(\d{{1,6}})\s*[-–—]\s*((?:MDT|[A-Z]{{2,}}(?=[/-]))[A-Z./\-]*)\s*$", re.I)
+
+
+def linea_solo_codigo(linea):
+    """La línea es solo el código del documento («MEMORANDO N° 0026-2023-MDT/GM/FCD»), sin frase alrededor."""
+    limpia = linea.strip()
+    hallazgo = ENCABEZADO.match(limpia)
+    return bool(hallazgo) and len(limpia) <= 70 and re.fullmatch(r'[\s.:;,_\-–—|]*', limpia[hallazgo.end():]) is not None
+
+
+def leer_encabezado(linea):
+    """(tipo, numero, anio, siglas) del código del documento en una línea, o None."""
+    # Nombre de archivo con guiones: «MEMORANDO-N°-0026-2023-MDT-GM» → «MEMORANDO N° 0026-2023-MDT-GM».
+    linea = re.sub(r'^(\W*[A-Za-zÁÉÍÓÚáéíóúñÑ ]+?)[-_]+(N(?:RO|[°ºª*.o])\.?)[-_\s]*(?=\d)', r'\1 \2 ', linea)
+    if hallazgo := ENCABEZADO.match(linea):
+        tipo, correlativo, anio, siglas = hallazgo.groups()
+    elif hallazgo := ENCABEZADO_ANIO_FINAL.match(linea):
+        tipo, correlativo, siglas, anio = hallazgo.groups()
+    elif hallazgo := ENCABEZADO_SIN_ANIO.match(linea):
+        tipo, correlativo, siglas = hallazgo.groups()
+        anio = None
+    else:
+        return None
+    siglas = re.sub(r"\s*\|\s*", "/", siglas or "")
+    siglas = re.sub(r"\s*[-–—]\s*", "-", siglas)
+    siglas = re.sub(r"\s*([/.])\s*", r"\1", siglas)
+    siglas = re.sub(r"^[-/.]+", "", siglas).strip(" -/")
+    siglas = re.sub(r"\.(?=[/-])", "", siglas)  # «IMG./RRPP» → «IMG/RRPP»
+    siglas = re.sub(r"(?<![\w.])0(?=[A-Z]{2})", "O", siglas)  # «0FC» → «OFC»
+    # «MDI» es «MDT» mal leído (esa sigla no existe); una letra suelta al final («-Ó») es una mancha.
+    siglas = re.sub(r"(?<![A-Za-z])M[DO0][IT1](?![A-Za-z])", "MDT", siglas)
+    # «MDT/EM/FCD», «BM/MDT», «MDT/6M»: la G de «GM» (Gerencia Municipal) mal leída junto a MDT.
+    if re.search(r'(?<![A-Za-z])MDT(?![A-Za-z])', siglas):
+        siglas = re.sub(r"(?<![A-Za-z])[EB68]M(?![A-Za-z])", "GM", siglas)
+    siglas = re.sub(r"[-/.](?:[^\x00-\x7f]|[a-z])$", "", siglas).rstrip(".")
+    return tipo_de_texto(tipo), correlativo.replace(' ', ''), int(anio) if anio else None, re.sub(r"\s+", "-", siglas)
+
+
 ETIQUETAS = {
     "asunto": r"asunto",
     "remitente": r"de|remitente",
@@ -40,12 +97,26 @@ ETIQUETAS = {
     "fecha": r"fecha",
     "presentado_por": r"presentado\s+por",
 }
+ETIQUETAS_AMPLIAS = {"remitente": r"de|del", "destinatario": r"para|al|a"}
+TITULOS_PERSONA = (r"C\.?\s?P\.?\s?C\.?C?\.?|CPCC?\.?|CPE\.?|ING\.?|ABOG?\.?|LIC\.?|SR[A]?\.?|DR[A]?\.?|ECON\.?|ARQ\.?|MG\.?|"
+                   r"PROF\.?|BACH\.?|TEC\.?|CAP\.?|SS\s+PNP")
 MESES = "enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre".split()
 MAX_PAGINAS = 100
 MAX_TEXTO_PAGINA = 12000
 MAX_TEXTO_TOTAL = 180000
 MAX_SEGUNDOS_LECTURA = 45
+# Cada página más suma tiempo de lectura: con un tope fijo, un PDF de 14 páginas quedaba leído hasta la 6.ª.
+SEGUNDOS_POR_PAGINA = 9
 PDFIUM_LOCK = Lock()
+
+
+def anio_minimo_archivo():
+    """Primer año que guarda el archivo (gestión 2023-2026). Un año anterior en un código es un error del
+    OCR («013- 20123» leído como 2012). ARCHIVO_ANIO_MINIMO lo cambia si se digitalizan años anteriores."""
+    try:
+        return int(os.getenv('ARCHIVO_ANIO_MINIMO', '2023'))
+    except ValueError:
+        return 2023
 
 
 def normalizar(texto):
@@ -125,6 +196,13 @@ def dia_legible(texto):
 
 def fecha_documental(texto, anio_defecto=None):
     texto = texto.strip()
+    if not re.fullmatch(r'[\d/.\-]+', texto):
+        # «19? de Abril»: signo pegado al día. «Tamburco2ldejuliodel 2093»: palabras pegadas por el OCR.
+        texto = re.sub(r'(\d)[?*°º]+(?=\s)', r'\1', texto)
+        # «8l de enero»: el 3 del día leído como 8 (81 no existe) → «3l» → 31.
+        texto = re.sub(r'\b8([1lIÍ])(?=\s*de\b)', r'3\1', texto)
+        texto = re.sub(r'(?i)([a-z]{3})(\d)', r'\1 \2', texto)
+        texto = re.sub(rf'(?i)\b([0-9][0-9lI]?)de({"|".join(MESES)}|setiembre)(del?)?', r'\1 de \2 \3 ', texto)
     fecha = _fecha_documental(dia_legible(normalizar(texto)) if not re.fullmatch(r'[\d/.\-]+', texto) else texto, anio_defecto)
     if anio_defecto and anio_fecha_corregible(fecha[:4], anio_defecto):
         # Año imposible del OCR («del 2924», «del 2074»): se usa el del número del documento.
@@ -177,8 +255,36 @@ def sugerir(paginas):
     return ficha, evidencia
 
 
+def normalizar_etiquetas(pagina):
+    """«PARA —— : CPC. …», «ASUNTO — : …», «REFER. + INFORME…», «A :: CPC …»: etiquetas del encabezado con rayas o
+    signos dobles en lugar de los dos puntos → «PARA : …»."""
+    pagina = re.sub(r'(?im)^(\W{0,2}(?:PARA|PAR[AÁ]|ASUNTO|REFER\.?|REFERENCIA|REF\.?|FECHA|DE|DEL|AL|A))[ \t]*(?:[—–\-]+[ \t]*:?|::|\+)[ \t]*',
+                    r'\1 : ', pagina or '')
+    # «PARA» sola en una línea y «: DENIS GIOVANNI…» en la siguiente.
+    pagina = re.sub(r'(?im)^(\W{0,2}(?:PARA|ASUNTO|DE|AL|A))[ \t]*(?:\r?\n[ \t]*)+:[ \t]*(?=\S)', r'\1 : ', pagina)
+    # «FARA CPE. ERICO…», «PARA CPC. …» sin dos puntos, «FEGHA — :…»: etiqueta mal leída o sin separador.
+    pagina = re.sub(r'(?m)^(\W{0,2})(?:FARA|PAPA|PARA)[ \t]*[<«]?[ \t]*(?=(?:C\.?\s?P|ING|ABOG|LIC|ECON|ARQ|SR|DR|MG|PROF|TEC)\w*[.,])', r'\1PARA : ', pagina)
+    pagina = re.sub(r'(?m)^(\W{0,2})FEGHA\b', r'\1FECHA', pagina)
+    if not re.search(r'(?im)^\W{0,2}A\s*S\s*U\s*N\s*T\s*O\b', pagina):
+        # «PARA : CPC. EVELIA…», su cargo y luego «: REMITIR CERTIFICACIÓN…» sin la etiqueta ASUNTO (no se imprimió
+        # o el OCR la perdió): la primera línea que empieza con «:» en las 4 siguientes a PARA es el asunto.
+        lineas = pagina.split('\n')
+        for i, linea in enumerate(lineas):
+            if re.match(r'^\W{0,2}PARA\s*:', linea):
+                for j in range(i + 1, min(i + 5, len(lineas))):
+                    if re.match(r'^\W{0,2}(?:FECHA|REF)', lineas[j], re.I):
+                        break
+                    if re.match(r'^\s*:\s*[A-ZÁÉÍÓÚÑ¿]', lineas[j]):
+                        lineas[j] = 'ASUNTO ' + lineas[j].strip()
+                        break
+                break
+        pagina = '\n'.join(lineas)
+    return pagina
+
+
 def _sugerir(paginas):
     ficha, evidencia = {}, {}
+    paginas = [normalizar_etiquetas(p) for p in paginas]
     # La ficha pertenece al documento principal (primera pagina).
     # Los encabezados y destinatarios de anexos no deben completar sus campos.
     for numero, pagina in enumerate(paginas[:1], 1):
@@ -188,16 +294,35 @@ def _sugerir(paginas):
                 ficha['asunto'] = asunto
                 evidencia['asunto'] = {'pagina': numero, 'linea': fuente}
         en_cabecera = True
-        for linea in pagina.splitlines():
-            if re.match(r'^\s*(?:SE[ÑN]OR|ASUNTO|REF\b|REFERENCIA|PRESENTE|A\s*:|DE\s*:)', linea, re.I):
+        for orden, linea in enumerate(pagina.splitlines()):
+            # El cuerpo de un acuerdo o resolución (VISTO, CONSIDERANDO, «Que, …») cita otros documentos
+            # («el Informe N°856-2023-…»): su código nunca es el del documento.
+            if re.match(r'^\s*(?:SE[ÑN]OR|ASUNTO|REF\b|REFERENCIA|PRESENTE|A\s*:|DE\s*:|VISTOS?\b|CONSIDERANDO|'
+                        r'POR\s+CUANTO|SE\s+RESUELVE|ACUERDA\b|Que\s*[,:])', linea, re.I) \
+                    or re.search(r'\bConste\s+por\b|\bCERTIFICA\s+QUE\b|\bHABIENDO\s+CONSTATADO\b|\bmediante\s*$', linea, re.I):
+                # Contratos («Conste por el presente… mediante Resolución de Alcaldía N° 002-2023») y certificados
+                # («…SEGÚN EL INFORME N° 025-2023-HAH/PM/MDT»): lo que sigue cita otros documentos.
                 en_cabecera = False
-            if en_cabecera and "tipo" not in ficha and (hallazgo := ENCABEZADO.match(linea)):
-                tipo, correlativo, anio, siglas = hallazgo.groups()
-                tipo = tipo_de_texto(tipo)
-                ficha.update(tipo=tipo, numero=correlativo, anio=int(anio), siglas=re.sub(r"\s*[-–]\s*", "-", siglas).lstrip("-"))
+            if en_cabecera and "tipo" not in ficha and (hallazgo := leer_encabezado(linea)):
+                tipo, correlativo, anio, siglas = hallazgo
+                ficha.update(tipo=tipo, numero=correlativo, anio=anio, siglas=siglas)
+                if anio is None:
+                    del ficha['anio']
                 for campo in ("tipo", "numero", "anio", "siglas"):
-                    if ficha[campo]:
+                    if ficha.get(campo):
                         evidencia[campo] = {"pagina": numero, "linea": linea.strip()[:500]}
+            if numero == 1 and not en_cabecera and "tipo" not in ficha and orden < 30 \
+                    and not re.search(r'\b(?:VISTOS?|CONSIDERANDO|RESUELVE|ACUERDA)\b|^\s*Que\s*[,:]', pagina[:pagina.find(linea)], re.I | re.M) \
+                    and linea_solo_codigo(linea) and (hallazgo := leer_encabezado(linea)):
+                # El OCR leyó el código («MEMORANDO N° 0026-2023-MDT/GM/FCD») debajo de AL/ASUNTO/FECHA: una línea que
+                # es solo el código vale como el del documento; las citas del texto van dentro de una frase.
+                tipo, correlativo, anio, siglas = hallazgo
+                ficha.update(tipo=tipo, numero=correlativo, anio=anio, siglas=siglas)
+                if anio is None:
+                    del ficha['anio']
+                for campo in ("tipo", "numero", "anio", "siglas"):
+                    if ficha.get(campo):
+                        evidencia[campo] = {"pagina": numero, "linea": linea.strip()[:500], "origen": "Código del documento (el OCR lo leyó debajo de la cabecera)"}
             if numero == 1 and "fecha" not in ficha and re.match(r"^\s*tamburco\s*[,;]", linea, re.I):
                 try:
                     ficha["fecha"] = fecha_documental(linea.strip())
@@ -207,7 +332,16 @@ def _sugerir(paginas):
             for campo, etiquetas in ETIQUETAS.items():
                 if campo in ficha:
                     continue
-                match = re.match(rf"^\s*(?:{etiquetas})\s*:\s*(.+)$", linea, re.I)
+                match = re.match(rf"^\s*(?:{etiquetas})\s*:\s*(.+)$", linea, re.I) or (
+                    # El OCR lee «PARA :» como «PARÁ :» o «PARA ¿LIC.».
+                    campo == 'destinatario' and re.match(r"^\s*PAR[AÁ]\s*[:¿;+]\s*[¿]?\s*(.+)$", linea, re.I)) or (
+                    # Bloque A/DE del encabezado con los dos puntos mal leídos: «AL :», «DEL :», «A 2 CPC.»,
+                    # «DE + Abog.», «Para 7 C.P.C», «DE *:», o sin ellos delante de un título («A Cpc. Fidencio»).
+                    orden < 40 and campo in ('remitente', 'destinatario') and re.match(
+                        rf"^\W{{0,2}}(?:{ETIQUETAS_AMPLIAS[campo]})(?:\s*[:;+*'’]+\s*|\s+[237z]\s+|\s+(?=(?:{TITULOS_PERSONA})\s))(.+)$",
+                        linea, re.I)) or (
+                    # «Fecha 03/01/2023», «FECHA 2 Tamburco, …»: sin los dos puntos.
+                    orden < 40 and campo == 'fecha' and re.match(r"^\W{0,2}fecha(?:\s+[23z]\s+|\s+(?=\d{1,2}[/.-]\d))(.+)$", linea, re.I))
                 if match:
                     valor = match[1].strip()[:500]
                     if campo == "fecha":
@@ -271,11 +405,16 @@ def fecha_cabecera(texto, ficha, evidencia):
     # Año del número del documento, aunque el OCR lo haya leído fuera del inicio de línea
     # («SS | CARTA N* 084-2024-GM-MDT»). Un año imposible del OCR (2924) no cuenta.
     anio = ficha.get('anio')
-    if not (isinstance(anio, int) and 1900 <= anio <= date.today().year + 1):
+    if not (isinstance(anio, int) and anio_minimo_archivo() <= anio <= date.today().year + 1):
         hallado = re.search(rf'(?:{PATRON_TIPOS})\s*N\W{{0,3}}\s*\d{{1,6}}\s*[-–]\s*((?:19|20)\d{{2}})\b', texto, re.I)
         anio = int(hallado[1]) if hallado and int(hallado[1]) <= date.today().year + 1 else None
+    # «Lima, 21 de noviembre de 2023» (carta de otra ciudad) puede ir debajo del destinatario: la línea
+    # completa «Ciudad, día de mes de año» vale aunque esté después de «Señor … Presente».
+    lugar_fecha = [l for l in lineas[:40] if re.match(
+        r'^\W{0,3}[A-ZÁÉÍÓÚÑ][a-záéíóúñ]+(?:\s+[A-ZÁÉÍÓÚÑa-záéíóúñ]+)?\s*,\s*\d{1,2}\s+de\s+[A-Za-záéíóúñ]+\s+(?:de|del)\s+(?:19|20)\d\d\b', l)
+        and not re.search(r'\bfecha\b|\bref', l, re.I)]
     # Primero las líneas con el nombre del lugar; después cualquier otra línea de cabecera.
-    for linea in [*rotuladas, *sorted(candidatas, key=lambda l: not LUGAR_OCR.search(l))]:
+    for linea in [*rotuladas, *sorted(candidatas, key=lambda l: not LUGAR_OCR.search(l)), *lugar_fecha]:
         try:
             fecha = fecha_documental(linea, anio_defecto=anio)
         except ValueError:
@@ -356,7 +495,9 @@ CARGO_INICIO = re.compile(r'^(?:JEF[EA]|REGIDOR|RESPONSABLE|DIRECTOR|ASESOR|GERE
                           r'PRESIDENT|COORDINADOR|ENCARGAD|TESORER|CONTADOR|ESPECIALISTA|ASISTENTE|PROCURADOR|PROYECTISTA|'
                           r'SUPERVISOR|RESIDENTE|ADMINISTRADOR|ABOGAD|T[EÉ]CNICO\s+DE|REPRESENTANTE|CONSULTOR|RESP[A-Z]NSABLE)'
                           r'[A-ZÁÉÍÓÚÑ]*\b')  # DIRECTORA, REGIDORA, PRESIDENTE…
-FIN_DESTINATARIOS = re.compile(r'^(?:PRESENTE|ASUNTO|REF|FECHA|CARTA|OFICIO|DE\s*[:.]|POR\s+MEDIO|TENGO|ES\s+GRATO|ATENTAMENTE)\b', re.I)
+# «C.C. :», «c/c», «CC :» (con copia) y «DE»/«DEL» con los dos puntos mal leídos también cierran el bloque «A:».
+FIN_DESTINATARIOS = re.compile(r'^(?:(?:PRESENTE|ASUNTO|REF|FECHA|CARTA|OFICIO|DE\s*[:.]|POR\s+MEDIO|TENGO|ES\s+GRATO|ATENTAMENTE)\b'
+                               r'|DE\s*[;+*]|DEL?\s+[:;+*23]\s|C\.?\s?C\.?\s*:|C/[CE]\b|CC\s*:|ATENCI[OÓ]N\b)', re.I)
 
 
 def destinatarios_del_bloque(lineas):
@@ -403,7 +544,8 @@ def extraer_intervinientes(texto, ficha, evidencia):
                     continue
                 valores = [limpio] if (limpio := limpiar_persona(etiqueta[1])) else []
                 for siguiente in lineas[i + 1:i + 4]:
-                    if re.match(r'^(?:PRESENTE|ASUNTO|REF|FECHA|CARTA|OFICIO|DE)\b', siguiente, re.I):
+                    if re.match(r'^(?:PRESENTE|ASUNTO|REF|FECHA|CARTA|OFICIO|DE)\b', siguiente, re.I) \
+                            or FIN_DESTINATARIOS.match(re.sub(r'^[^\wÁÉÍÓÚÑ]+', '', siguiente)):
                         break
                     # No incluir sellos u otras etiquetas como si fueran personas.
                     if re.match(r'^(?:MUNICIPALIDAD|RECIBIDO|FIRMA|FOLIO)\b', siguiente, re.I):
@@ -508,6 +650,61 @@ def completar_personas_documento(ficha, evidencia, paginas):
                     evidencia['destinatario']={'pagina':numero,'linea':destino[0][:500],'origen':'Destinatario explícito de la parte resolutiva'}
 
 
+def limpiar_asunto_ocr(asunto):
+    """Quita lo que el OCR pega al asunto: los dos puntos o una letra suelta delante («z INFORME…»,
+    «, PLAN…», «— NOMBRAMOS…») y restos de sellos detrás («| 2 1 JUL 202% |», «! 2 3 prop 2», «(AAA A)»)."""
+    # Una «A», «Y», «O» o «E» delante puede ser parte del asunto («A FAVOR DE…»): esas se conservan.
+    asunto = re.sub(r'^(?:[\s,:;.+—–\-_|>*]|[zZ3Éb-df-hj-np-xBCDFGHJ-NP-XZ]\s(?=[A-ZÁÉÍÓÚÑ¿]))+', '', asunto)
+    asunto = re.sub(r'^Zdo\b', '2do', asunto)
+    asunto = re.split(r'\s+[|!]\s|\s+\|\s*\d|\s>\.\s', asunto, maxsplit=1)[0]
+    asunto = re.sub(r'\s*\(?\bA{2,}(?:\s+A{1,4})*\)?\s*$', '', asunto)
+    while True:
+        recortado = re.sub(r'\s+(?:\d{1,3}%?|[a-z]{1,3}|[A-Z]{1}|[^\w\s“”"().]+)\s*$', '', asunto)
+        if recortado == asunto:
+            break
+        asunto = recortado
+    return corregir_palabras_ocr(asunto.strip(' :;,|'))
+
+
+# Palabras frecuentes de los asuntos municipales: el OCR las deforma («PRESIÓAAESTAL», «DESIENACIÓN», «INFURME»).
+VOCABULARIO_ASUNTO = ('PRESUPUESTAL', 'PRESUPUESTO', 'CERTIFICACIÓN', 'CRÉDITO', 'DESIGNACIÓN', 'ACREDITACIÓN', 'RESOLUCIÓN',
+                      'AUTORIZACIÓN', 'INFORME', 'INFORMACIÓN', 'REMITIR', 'DOCUMENTOS', 'DOCUMENTO', 'GIRADO', 'SOLICITO',
+                      'MUNICIPALIDAD', 'TAMBURCO', 'GERENTES', 'ALCALDÍA', 'PLANEAMIENTO', 'CONTABILIDAD', 'TESORERÍA',
+                      'ASIGNACIÓN', 'APROBACIÓN', 'RESPONSABLE', 'REGISTRO', 'PROCEDER', 'FACCIONAR', 'MUNICIPAL')
+# Palabras válidas parecidas a las del vocabulario: nunca se «corrigen» (SOLICITUD no es SOLICITO).
+PALABRAS_VALIDAS = frozenset(normalizar(p).upper() for p in (
+    'SOLICITUD', 'SOLICITA', 'SOLICITAMOS', 'SOLICITAN', 'INFORMES', 'INFORMA', 'INFORMAR', 'INFORMATIVO', 'DOCUMENTARIO',
+    'RESOLUCIONES', 'AUTORIZA', 'AUTORIZAR', 'REGISTROS', 'REGISTRAR', 'GERENTE', 'GERENCIA', 'MUNICIPALES', 'PRESUPUESTARIO',
+    'PRESUPUESTARIA', 'PRESUPUESTOS', 'CERTIFICADO', 'CERTIFICA', 'CREDITOS', 'PROCEDE', 'PROCEDA', 'REMITE', 'REMITO', 'REMITA',
+    'REMITIDO', 'DESIGNA', 'DESIGNAR', 'ASIGNA', 'ASIGNAR', 'APROBAR', 'APRUEBA', 'RESPONSABLES', 'DOCUMENTADO', 'DOCUMENTADA',
+    'ACREDITA', 'ACREDITAR', 'GIRADOS', 'CONTABLE', 'TESORERO', 'ALCALDE', 'PLANEAR', 'MUNICIPIO', 'INFORMACIONES'))
+
+
+def corregir_palabras_ocr(texto):
+    """«CERTIFICACIÓN DE CRÉDITO PRESIÓAAESTAL» → «… PRESUPUESTAL»; «DESIENACIÓN» → «DESIGNACIÓN».
+    Solo cambia palabras de 6+ letras muy parecidas (≥ 0,8) a una del vocabulario y que no sean ya una palabra
+    del vocabulario o su plural."""
+    import difflib
+    claves = {normalizar(p).upper(): p for p in VOCABULARIO_ASUNTO}
+    # «CRÉDITO PRESUPU», «CREDIT RRESUPUESTA», «CRÉDITO P ESUPUESTAL. 31 EN»: la frase fija completa.
+    texto = re.sub(r'\bGON(?= LA\b| EL\b| LOS\b| LAS\b)', 'CON', texto)  # «PROCEDER GON LA FASE…»
+    texto = re.sub(r'\s+[A-Z]{3}/\d{2,4}\s*$', '', texto)  # «… FEB/202»: fechador del sello pegado al final
+    texto = re.sub(r'(?i)\b(CERTIFICACI[OÓ]N\s+DE\s+)CR[EÉ]DIT\w*\s+(?:PRE\s|P\s)?[^\s]*[PR]?\s?[^\s]*(?:\s+\S{1,3})*\s*$',
+                   lambda m: m[1] + ('CRÉDITO PRESUPUESTAL' if m[0].isupper() or m[1].isupper() else 'crédito presupuestal'), texto)
+
+    def cambiar(m):
+        palabra = m[0]
+        clave = normalizar(palabra).upper()
+        if len(clave) < 6 or clave in claves or clave in PALABRAS_VALIDAS or any(clave.startswith(c) for c in claves):
+            return palabra
+        parecida = difflib.get_close_matches(clave, claves, n=1, cutoff=0.8)
+        if not parecida:
+            return palabra
+        nueva = claves[parecida[0]]
+        return nueva if palabra.isupper() else nueva.capitalize() if palabra[:1].isupper() else nueva.lower()
+    return re.sub(r'[A-Za-zÁÉÍÓÚÑáéíóúñ]+', cambiar, texto)
+
+
 def extraer_asunto(texto):
     """Extrae el asunto explicito, sin resumir ni inventar el contenido."""
     lineas = texto.splitlines()
@@ -518,7 +715,7 @@ def extraer_asunto(texto):
         # OCR puede separar etiqueta, ruido y valor en bloques distintos.
         if not match[1].strip():
             for desplazamiento, candidata in enumerate(lineas[indice + 1:indice + 7], 1):
-                if re.match(r'^\s*(?:REF\b|REFERENCIA\b|FECHA\b)', candidata, re.I):
+                if re.match(r'^\s*(?:REF\b|REFER\b|REFERENCIA\b|FECHA\b)', candidata, re.I):
                     break
                 valor_separado = re.match(r'^\s*[:：]\s*(\S.*)$', candidata)
                 if valor_separado:
@@ -531,12 +728,13 @@ def extraer_asunto(texto):
                 if partes:
                     break
                 continue
-            if re.match(r'^(?:[a-zA-Z]{1,2}\s+)?(?:REF(?:ERENCIA)?\b|FECHA\b|DE\s*[:.]|PARA\s*[:.]|A\s*[:.]|ANEXO\b|ADJUNTO\b|ATENTAMENTE\b|POR\s+MEDIO\b|TENGO\b|ME\s+DIRIJO\b|ES\s+GRATO\b|PRESENTE\b|[-_=]{3})', valor, re.I):
+            if re.match(r'^(?:\S{1,3}\s+)?(?:REF(?:ER|ERENCIA)?\b|FECHA\b|OBRA\s*:|DE\s*[:.]|PARA\s*[:.]|A\s*[:.]|ANEXO\b|ADJUNTO\b|ATENTAMENTE\b|POR\s+MEDIO\b|TENGO\b|ME\s+DIRIJO\b|ES\s+GRATO\b|PRESENTE\b|[-_=]{3})', valor, re.I) \
+                    or re.search(r'\b(?:tamburco|abancay)\s*,?\s*\d{1,2}\s+de\s+[a-z]', valor, re.I):
                 break
             partes.append(valor)
             if len(partes) >= 4:
                 break
-        asunto = re.sub(r'\s+', ' ', ' '.join(partes)).strip()[:500]
+        asunto = limpiar_asunto_ocr(re.sub(r'\s+', ' ', ' '.join(partes)).strip())[:500]
         if asunto:
             return asunto, (linea.strip() + ' ' + asunto)[:500]
     return '', ''
@@ -549,6 +747,16 @@ CONFUSIONES_OCR = {frozenset(par) for par in ('38', '08', '68', '58', '56', '17'
 # prevalece el nombre del archivo. Con otros dígitos (051 ↔ 052, 045 ↔ 046) el archivo pudo estar
 # mal nombrado: se pide revisión mostrando ambos números.
 CONFUSION_CODIGO = frozenset({frozenset({'3', '8'})})
+
+
+def ceros_mal_leidos(leido, esperado):
+    """«901» leído donde el nombre del PDF dice «001»: el número escrito a mano en el espacio del sello
+    («OFICIO N° __-2023») y los ceros de relleno mal leídos. Solo difieren los ceros iniciales del nombre."""
+    leido, esperado = str(leido), str(esperado)
+    if len(leido) != len(esperado) or not (leido.isdigit() and esperado.isdigit()) or not esperado.startswith('0'):
+        return False
+    ceros = len(esperado) - len(esperado.lstrip('0'))
+    return leido[ceros:] == esperado[ceros:] and leido[:ceros] != esperado[:ceros]
 
 
 def digitos_confundibles(leido, esperado, pares=None):
@@ -564,7 +772,7 @@ ACENTOS_TIPO = {'multiple': 'múltiple', 'resolucion': 'resolución', 'tecnico':
                 'circular': 'circular', 'directoral': 'directoral', 'informacion': 'información', 'solicitud': 'solicitud',
                 'opinion': 'opinión', 'notificacion': 'notificación', 'decreto': 'decreto'}
 # El año es opcional: las órdenes del SIGA se nombran «ORDEN DE SERVICIO N° 0631.pdf» y el año sale del PDF.
-CODIGO_LIBRE = re.compile(r'^\s*(.+?)\s+N(?:[ÚU]MERO|[.°ºoOª?*\s])*\s*[:.]?\s*(\d{1,8}(?:-[A-Za-z]{1,4})?)'
+CODIGO_LIBRE = re.compile(r'^\s*(.+?)\s+N(?:[ÚU]MERO|[.°ºoOª?*\s])*\s*[:.]?\s*(\d{1,8}(?:-[A-Za-z]{1,4}(?![A-Za-z]))?)'
                           r'(?:\s*[-–]\s*((?:19|20)\d{2})((?:\s*[-–/]\s*[\w.]+)*))?', re.I)
 
 
@@ -595,8 +803,13 @@ def tipo_desde_carpeta(original, origen):
         palabras = [p for p in palabras if not re.fullmatch(r'emitid[oa]s?|recibid[oa]s?|\d+', p)]
         # «ORDENANZAS» y «ORDENANZA MUNICIPAL N° 3…»: se compara en singular.
         singular = lambda ps: [singular_palabra(p) for p in ps]
-        if not palabras or singular(palabras) != singular(clave_prefijo)[:len(palabras)]:
+        # «CERTIFICADO DOMICILIAIO»: una carpeta escrita con una falta sigue nombrando el tipo.
+        parecidas = lambda a, b: a == b or (len(a) > 5 and distancia(a, b) <= (2 if len(a) >= 9 else 1))
+        esperado = singular(clave_prefijo)[:len(palabras)]
+        if not palabras or len(esperado) != len(palabras) or not all(map(parecidas, singular(palabras), esperado)):
             continue
+        if singular(palabras) != esperado:
+            palabras = clave_prefijo[:len(palabras)]  # se toma la ortografía del nombre del PDF
         tipo = tipo_de_texto(' '.join(palabras))
         if not tipo:
             tipo = ' '.join(ACENTOS_TIPO.get(p, p) for p in singular(palabras)).capitalize()
@@ -617,7 +830,8 @@ def anio_fecha_corregible(anio_fecha, anio_doc):
 
 
 AÑOS_TEXTO = re.compile(r'(?<![\d\-/.])((?:19|20)\d{2})(?![\d\-/])')
-SIGA = re.compile(r'Sistema\s+Integrado\s+de\s+Gest|M[oó]dulo\s+de\s+Log[ií]stica|Cuadro\s+Adquisic', re.I)
+# El OCR suele cortar la primera letra del margen («istema Integrado», «ódulo de Logística»).
+SIGA = re.compile(r'S?istema\s+Integrado\s+de\s+Gest|Integrado\s+de\s+Gesti[oó]n\s+Administrativa|M?[oó]dulo\s+\w{2}\s+Log[ií]stica|Cuadro\s+Adquisic', re.I)
 # Líneas que no son el asunto de una orden: condiciones, adjuntos, cabeceras de la tabla.
 NO_ASUNTO = re.compile(r'^\W*(?:SE\s+ADJUNTA|EL\s+SERVICIO\s+SE|EL\s+SERVICIO\s+SER|PLAZO|LUGAR|FUNCIONES|DESCRIPCI|VALOR|TOTAL|\d)', re.I)
 
@@ -638,12 +852,13 @@ def asunto_legible(texto):
 def remitente_siga(texto):
     """Quien emite un documento del SIGA: el centro de costo que pide (anexos) o la unidad ejecutora (órdenes)."""
     # «Centro de Costo: 300259.06.01 GERENCIA MUNICIPAL» (anexos) o «Dirección Solicitante : GERENCIA MUNICIPAL» (pedidos).
-    centro = re.search(r'(?:Centro\s+de\s+Costo|Direcci[oó]n\s+Solicitante)\s*[:;]?\s*[\d.]*\s*([A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ ,.-]{4,80}?)\s*$', texto, re.M)
+    # Sin restos del sello al final de la línea («GERENCIA MUNICIPAL ' PS CEMIS»).
+    centro = re.search(r"(?:Centro\s+de\s+Costo|Direcci[oó]n\s+Solicitante)\s*[:;]?\s*[\d.]*\s*([A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ ,.-]{4,80}?)\s*(?:[\'’|].*)?$", texto, re.M)
     # «UNIDAD EJECUTORA —: 009 …»: el OCR a veces lee una raya antes de los dos puntos.
     ejecutora = re.search(r'UNIDAD\s+EJECUTORA[\s—–\-]*[:;]?\s*\d*\s*(MUNICIPALIDAD\s+(?:DISTRITAL|PROVINCIAL)\s+DE\s+[A-ZÁÉÍÓÚÑ]{4,})', texto)
     if not (hallado := centro or ejecutora):
         return None
-    nombre = ' '.join(hallado[1].split()).strip(' .,-')
+    nombre = re.sub(r'\s+RECIBID[OA]?\b.*$', '', ' '.join(hallado[1].split()), flags=re.I).strip(' .,-')
     if normalizar(nombre) == 'gerencia municipal':
         nombre = 'Gerencia Municipal - Municipalidad Distrital de Tamburco'
     return nombre, {'pagina': 1, 'linea': hallado[0].strip(),
@@ -676,7 +891,8 @@ def completar_orden_siga(ficha, evidencia, paginas, numero_archivo=None):
     # el «05» del nombre del archivo es el N° del anexo y el número del documento es el del pedido.
     # Solo cuando el documento ES el pedido: las órdenes citan su pedido en el texto
     # («SE ADJUNTA: - PEDIDO DE SERVICIO N° 582») y ese número no es el de la orden.
-    es_pedido = not anexo and re.search(r'^[ \t]*PEDIDO\s+DE\s+(?:SERVICIO|COMPRA)\s+N', texto[:1200], re.I | re.M) \
+    es_pedido = not anexo and (re.search(r'^[ \t]*PEDIDO\s+DE\s+(?:SERVICIO|COMPRA)\s+N', texto[:1200], re.I | re.M)
+                               or normalizar(str(ficha.get('tipo') or '')).startswith('pedido de')) \
         and not re.search(r'ORDEN\s+DE\s+(?:SERVICIO|COMPRA)\s+N', texto[:1200], re.I)
     pedido = None if not es_pedido else (
         re.search(r'^[ \t]*PEDIDO\s+DE\s+\S+\s+N\W{0,4}[ \t]*\|?[ \t]*(\d{4,10})', texto[:1200], re.I | re.M)
@@ -686,15 +902,38 @@ def completar_orden_siga(ficha, evidencia, paginas, numero_archivo=None):
         evidencia['numero'] = {'pagina': 1, 'linea': pedido[0], 'formulario': True,
                                'origen': 'Número del pedido impreso en el recuadro'
                                          + (f' (el «{numero_archivo}» del nombre es el N° del anexo)' if numero_archivo else '')}
-        if not ficha.get('asunto') and (motivo := re.search(r'^\W*Motivo\s*[:;.\-]*\s*([^\r\n]+)(\s*\n\s*[*]?[ \t]*[A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ ,.]+?\r?$)?', texto, re.M)):
+    if es_pedido:
+        numero_pedido = int(pedido[1]) if pedido and int(pedido[1]) else int(re.sub(r'\D', '', str(ficha.get('numero') or numero_archivo or '0')) or 0)
+        clase = re.search(r'PEDIDO\s+DE\s+(?:SERVICIO|COMPRA)', texto, re.I)
+        clase = ' '.join(clase[0].split()).capitalize() if clase else str(ficha.get('tipo') or 'Pedido')
+        # «Motivo : …», «Moiivo « …» (OCR) o el motivo impreso justo encima de la etiqueta.
+        motivos = [m for m in (
+            re.search(r'^\W*M[o0][tiíl1]{1,3}vo[ \t]*[:;.\-«"“]*[ \t]*([^\r\n]{8,})(\s*\n\s*[*]?[ \t]*[A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ ,.]+?\r?$)?', texto, re.M),
+            re.search(r'^\W*-?\s*((?:SERVICIO|REQUERIMIENTO|ADQUISICI[OÓ]N|CONTRATACI[OÓ]N)\b[^\n]{10,})\n\s*Motivo\s*$()', texto, re.M),
+            re.search(r'^[ \t]*Motivo[ \t\r]*\n\s*[+*\-]?\s*([^\n]{10,})()', texto, re.M)) if m]
+        for motivo in motivos if not ficha.get('asunto') else ():
             contenido = asunto_legible(motivo[1] + ' ' + re.sub(r'^\s*\*?\s*', '', motivo[2] or ''))
+            # Un motivo dice qué se pide: sin restos del OCR delante («+ », «pri », «dolo poo») y con la
+            # palabra que lo nombra; si no, es otra línea («ntregar a Sría)», «Fl ccacono») y se prueba la siguiente.
+            clave = re.search(r'\b(?:SERVICIOS?|REQUERIMIENTO|ADQUISICI[OÓ]N|CONTRATACI[OÓ]N|COMPRA)\b', contenido or '', re.I)
+            contenido = contenido[clave.start():] if clave and clave.start() <= 25 else ''
             if contenido:
-                clase = ' '.join(re.search(r'PEDIDO\s+DE\s+\S+', texto, re.I)[0].split()).capitalize()
-                ficha['asunto'] = f'{clase} N° {int(pedido[1])}: {contenido}'[:500]
+                ficha['asunto'] = (f'{clase} N° {numero_pedido}: {contenido}' if numero_pedido else contenido)[:500]
                 evidencia['asunto'] = {'pagina': 1, 'linea': motivo[0].strip(), 'origen': 'Motivo del pedido'}
+                break
         # Quien pide es la dirección solicitante, no la unidad ejecutora impresa en todos los formatos.
         if (emisor := remitente_siga(texto)) and emisor[1]['origen'].startswith('Dirección'):
             ficha['remitente'], evidencia['remitente'] = emisor
+        # El pedido se imprime en el Módulo de Logística y va a esa unidad, que lo atiende.
+        if not ficha.get('destinatario') and SIGA.search(texto[:1500] + ' Módulo de Logística' * (not pedido is None)):
+            ficha['destinatario'] = 'Unidad de Logística - Municipalidad Distrital de Tamburco'
+            evidencia['destinatario'] = {'pagina': 1, 'linea': (pedido[0] if pedido else 'Módulo de Logística').strip(),
+                                         'origen': 'Pedido del SIGA (Módulo de Logística): se dirige a la Unidad de Logística'}
+        # Lo pide la Gerencia Municipal: lo emite la Gerencia. Si lo pide otra área, la Gerencia lo recibe.
+        if not ficha.get('movimiento') and ficha.get('remitente'):
+            propio = 'gerencia municipal' in normalizar(ficha['remitente']) and 'sub' not in normalizar(ficha['remitente'])
+            ficha['movimiento'] = 'Emitido' if propio else 'Recibido'
+            evidencia['movimiento'] = {'pagina': 1, 'origen': f'Dirección solicitante: {ficha["remitente"]}'}
     if numero_archivo and not ficha.get('numero'):
         ficha['numero'] = str(int(re.sub(r'\D', '', numero_archivo) or 0)).zfill(4)
         evidencia['numero'] = {'origen': 'Nombre del PDF', 'linea': numero_archivo}
@@ -760,6 +999,414 @@ def completar_orden_siga(ficha, evidencia, paginas, numero_archivo=None):
         ficha['remitente'], evidencia['remitente'] = emisor
 
 
+from titulos import LEMA
+TAMBURCO_GM = 'Gerencia Municipal - Municipalidad Distrital de Tamburco'
+MESES_FECHA = r'(\d{1,2})\s*(?:d[ií]as\s+del\s+mes\s+)?de\s+([A-Za-zé]+)\s+(?:del?\s+)?(?:a[ñn]o\s+)?((?:19|20)\d{2})'
+# Entre el día y «días del mes» puede quedar ruido del sello que cae encima («a los 7 S mnprafio | días…»).
+FECHA_FIRMA = (r'(?:suscribe|firman)\b.{0,160}?(?:al|a\s+los|el)\s+(\d{1,2})\s*(?:[^\d\n]{0,25}?d[ií]as\s+del\s+mes\s+)?'
+               r'de\s+([A-Za-zé]+)\s+(?:del?\s+)?(?:a[ñn]o\s+)?((?:19|20)\d{2})')
+
+
+def _plano(texto):
+    return ' '.join(str(texto or '').split())
+
+
+def _fecha_texto(dia, mes, anio):
+    numero = NUMERO_MES.get(normalizar(mes)) or mes_ocr(normalizar(mes))
+    try:
+        return date(int(anio), int(numero), int(dia)).isoformat() if numero else None
+    except ValueError:
+        return None
+
+
+def completar_documento_especial(ficha, evidencia, paginas):
+    """Contratos, certificados domiciliarios y términos de referencia: no llevan las etiquetas
+    PARA/DE/ASUNTO de las cartas, así que sus datos salen de frases fijas del propio documento."""
+    if not paginas:
+        return
+    primera = paginas[0] or ''
+    plano = _plano(primera)
+    # Un «título» que es el lema del año no nombra el documento («Año de la Unidad, la Paz y el Desarrollo.pdf»).
+    if LEMA.search(str(evidencia.get('titulo_documento', {}).get('linea') or '')):
+        evidencia.pop('titulo_documento')
+    tipo = normalizar(str(ficha.get('tipo') or ''))
+    if (not tipo or tipo.startswith('termino de referencia')) and (
+            encabezado := re.search(r'^\W*(T[EÉ]RMINOS?\s+DE\s+REFERENCIA\b[^\n]*)', primera[:1500], re.I | re.M)):
+        ficha['tipo'], tipo = 'Término de referencia', 'termino de referencia'
+        evidencia['tipo'] = {'pagina': 1, 'linea': encabezado[1].strip()[:300], 'origen': 'Título del documento'}
+        evidencia.pop('titulo_documento', None)  # el nombre sale del tipo y la meta: el título es igual en todos los TDR
+    if tipo.startswith('certificado domiciliario'):
+        if re.search(r'GERENCIA\s+MUNICIPAL\b.{0,120}CERTIFICA', plano, re.I):
+            # Lo firma el Gerente Municipal; el «DE:» de la página siguiente es el informe policial adjunto.
+            ficha['remitente'] = TAMBURCO_GM
+            evidencia['remitente'] = {'pagina': 1, 'linea': re.search(r'GERENCIA\s+MUNICIPAL\b.{0,120}?CERTIFICA', plano, re.I)[0],
+                                      'origen': 'Quien certifica (Gerencia Municipal)'}
+        # «EL SR.», «ELSR.», «LASRA.», «eL se.», «LASEÑORA» …, hasta «IDENTIFICADO» («¡DENTIFICADO», «meNTIFICADO»).
+        personas = re.findall(r'\b(?i:EL|LA)\s*(?i:SR|SRA|SE|SE[ÑN]OR|SE[ÑN]ORA|SRTA)\.?\s+([A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ ]{5,80}?)\s*,?\s*(?:[a-z]{1,3}\s+)?(?i:[¡I]?\w{0,2}NTIFICAD)', plano)
+        # Sin letras sueltas que el OCR deja al final («EDWIN MENA UTAN L»).
+        personas = [re.sub(r'(?:\s+[A-ZÁÉÍÓÚÑ])+$', '', ' '.join(p.split())) for p in personas]
+        if personas:
+            ficha['destinatario'] = ' y '.join(dict.fromkeys(personas))
+            evidencia['destinatario'] = {'pagina': 1, 'linea': ficha['destinatario'], 'origen': 'Interesado a quien se expide el certificado'}
+            domicilio = re.search(r'DOMICILIO\s+LEGAL\s+EN\s+(.{4,220}?)(?:,?\s*DEL\s+DISTRITO|,\s*DISTRITO|,\s*PROVINCIA|,\s*QUIEN|,\s*JURISDICCI)', plano, re.I)
+            if not ficha.get('asunto') or evidencia.get('asunto', {}).get('requiere_revision'):
+                ficha['asunto'] = (f'Certificado domiciliario de {ficha["destinatario"]}'
+                                   + (f': domicilio legal en {domicilio[1].strip(" ,.")}' if domicilio else ''))[:500]
+                evidencia['asunto'] = {'pagina': 1, 'linea': (domicilio[0] if domicilio else ficha['destinatario'])[:500],
+                                       'origen': 'Interesado y domicilio que certifica el documento'}
+    if not ficha.get('fecha') and ficha.get('anio') and (
+            leida := re.search(r'Tamburco,?\s+([0-9ZzOo]{1,2})\s+de\s+([A-Za-zé]+)\s+del?\s+([0-9A-Za-z]{4})\b', primera)):
+        # «24 de julio del Z0Z3» o «Z4 … ZUZa» (letra condensada): el OCR lee el 2 como Z y el 0 como O/U.
+        # Vale solo si el año resultante es el del código; un último dígito ilegible se toma del código.
+        corregir = str.maketrans('ZzOoUuSs', '22000055')
+        anio_leido, anio_doc = leida[3].translate(corregir), str(ficha['anio'])
+        coincide = anio_leido == anio_doc or (anio_leido[:3] == anio_doc[:3] and not anio_leido[3].isdigit())
+        if coincide and leida[1].translate(corregir).isdigit() and (fecha := _fecha_texto(leida[1].translate(corregir), leida[2], ficha['anio'])):
+            ficha['fecha'] = fecha
+            evidencia['fecha'] = {'pagina': 1, 'linea': leida[0], 'requiere_revision': anio_leido != anio_doc,
+                                  'origen': 'Fecha del documento (dígitos leídos como letras por el OCR'
+                                            + ('; año completado con el del código' if anio_leido != anio_doc else '') + ')'}
+    if tipo.startswith('conformidad') and not ficha.get('destinatario'):
+        # Etiquetas en una columna y valores en otra: «PARA / ASUNTO … : CPCC. FIDENCIO … / Jefe(e) de la Unidad…».
+        if (valor := re.search(r'^\s*:\s*([^\n]{6,120})\n\s*(Jef[ea][^\n]{5,120})', primera, re.M)):
+            ficha['destinatario'] = f'{valor[1].strip()} · {valor[2].strip()}'
+            evidencia['destinatario'] = {'pagina': 1, 'linea': valor[0].strip()[:300], 'origen': 'Destinatario (etiqueta PARA en otra columna)'}
+    elif tipo.startswith('contrato'):
+        texto = _plano('\n'.join(paginas))
+        if not ficha.get('asunto'):
+            objeto = (re.search(r'tiene\s+por\s+objeto\s+(?:contratar\s+al\s+CONTRATISTA,?\s*)?(.{15,400}?)(?:\.\s|CL[AÁ]USULA)', texto, re.I)
+                      or re.search(r'Conste\s+por\s+el\s+presente\s+documento,?\s*(?:para\s+)?la\s+contrataci[oó]n\s+de\s+(.{15,400}?)(?:,?\s+que\s+celebra|\.\s)', texto, re.I)
+                      or re.search(r'LOCACI[OÓ]N\s+DE\s+SERVICIOS\s+N\W{0,4}[\w-]+\s*\.?\s*(.{15,500}?)\s*Conste\s+por', _plano(primera), re.I))
+            if objeto:
+                # Sin el resto del código («2023-GM-MDT.») ni el «PARA LA» con que empieza el objeto.
+                limpio = re.sub(r'^[\s\-–]*(?:\d{4}\s*)?[-–]?\s*(?:[A-Z]{1,5}[/\-])*MDT\.?\s*', '', objeto[1])
+                limpio = re.sub(r'^PARA\s+(?:LA|EL)\s+', '', limpio, flags=re.I)
+                limpio = re.sub(r'(?<=[”"])\s*\.?\s*\w{0,2}$', '', limpio)  # restos tras la comilla final
+                ficha['asunto'] = limpio.strip(' .,;:')[:500]
+                evidencia['asunto'] = {'linea': objeto[0][:500], 'origen': 'Objeto del contrato'}
+        if not ficha.get('destinatario'):
+            parte = re.search(r'(?:de\s+)?(?:la\s+)?otra\s+parte\s*[;:,]?\s*(?:a\s+)?(?:el|la)?\s*'
+                              r'(?:(?:Ingenier[oa]|Señor[a]?|Sr[a]?\.?|Lic\.?|Abog\.?|Arq\.?|CPC\.?)\s*[A-Za-zÁÉÍÓÚáéíóúñÑ ]{0,30}?,\s*)?'
+                              r'([A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ0-9 .&/-]{3,90}?)[\s,;“"]*(?:ss\s+)?(?:con\s+R\.?U\.?C|identificad|Representad)', texto)
+            if parte:
+                ficha['destinatario'] = re.sub(r'E\s*\./\.\s*R', 'E.I.R', parte[1]).strip(' .,;')
+                evidencia['destinatario'] = {'linea': parte[0][:500], 'origen': 'Contratista («la otra parte» del contrato)'}
+        if not ficha.get('remitente') and re.search(r'en\s+su\s+calidad\s+de\s+Gerente\s+Municipal|representado\s+por\s+su\s+GERENTE\s+MUNICIPAL', texto, re.I):
+            ficha['remitente'] = TAMBURCO_GM
+            evidencia['remitente'] = {'linea': 'en su calidad de Gerente Municipal', 'origen': 'Firma el contrato por la Municipalidad'}
+        if not ficha.get('fecha'):
+            firma = (re.search(r'Fecha de firma: ' + MESES_FECHA, texto)
+                     or re.search(r'(?:ciudad\s+de\s+Tamburco|ejemplares,?)\s*,?\s*(?:al|a\s+los|el)\s+' + MESES_FECHA, texto, re.I)
+                     or re.search(r'Tamburco,?\s+(?:el\s+|al\s+)?' + MESES_FECHA, texto, re.I))
+            if firma and (fecha := _fecha_texto(*firma.groups())):
+                ficha['fecha'] = fecha
+                evidencia['fecha'] = {'linea': firma[0][:300], 'origen': 'Fecha de suscripción del contrato'}
+    elif tipo.startswith('termino de referencia'):
+        unidad = re.search(r'Unidad\s+Org[aá]nica\s+que\s*\|?\s*([A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ \-]{8,90}?)\s*Requiere', plano, re.I) \
+            or re.search(r'[ÓO]rgano\s+y/o\s+Unidad\s+Org[aá]nica\s*:\s*([A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ \-]{8,90})', primera, re.I)
+        if unidad and not ficha.get('remitente'):
+            ficha['remitente'] = unidad[1].strip(' -').title().replace(' De ', ' de ').replace(' Y ', ' y ') + ' - Municipalidad Distrital de Tamburco'
+            evidencia['remitente'] = {'pagina': 1, 'linea': unidad[0][:300], 'origen': 'Unidad orgánica que requiere'}
+        # El TDR no lleva número propio: lo identifica el correlativo de la meta presupuestal («060-2023»).
+        meta = re.search(r'(?:Correlativo\s+de\s+meta|N\W{0,2}\s*Meta)\s*:?\s*(\d{2,4})\s*[-–]\s*((?:19|20)\d{2})(?!\d)', primera, re.I) \
+            or re.search(r'^\s*(\d{3})\s*[-–]\s*((?:19|20)\d{2})\s*$', primera, re.M)
+        if meta and not ficha.get('numero'):
+            ficha['numero'] = meta[1]
+            evidencia['numero'] = {'pagina': 1, 'linea': meta[0].strip(), 'requiere_revision': True,
+                                   'origen': 'Correlativo de la meta (el TDR no lleva número propio); confirmar'}
+        if meta and not ficha.get('anio') and anio_minimo_archivo() <= int(meta[2]) <= date.today().year + 1:
+            ficha['anio'] = int(meta[2])
+            evidencia['anio'] = {'pagina': 1, 'linea': meta[0].strip(), 'origen': 'Año de la meta presupuestal'}
+        if not ficha.get('movimiento') and unidad:
+            ficha['movimiento'] = 'Recibido'
+            evidencia['movimiento'] = {'pagina': 1, 'linea': unidad[0][:300], 'origen': 'Lo requiere otra unidad orgánica; la Gerencia lo recibe'}
+        cargo = re.search(r'Contrataci[oó]n\s+de\s+los\s+servicios\s+de\s+(?:un\s+|una\s+)?([A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ ]{3,40}?)\s+(?:de\s+actividad|para\s+la)', plano)
+        actividad = next((a for a in re.finditer(r'[“"]([A-ZÁÉÍÓÚÑ][^”"]{20,400})[”"]', plano)
+                          if not re.match(r'A[ñn]o\s+de', a[1], re.I)), None)
+        if not ficha.get('fecha'):
+            # Los TDR se firman sin fecha: se dice así en lugar de dejar el campo sin explicación.
+            evidencia['fecha'] = {'no_identificado': True, 'origen': 'Revisión del documento',
+                                  'linea': f'Este TDR no tiene fecha escrita (revisadas sus {len(paginas)} páginas). '
+                                           'Si la necesitas, tómala del contrato o requerimiento que lo acompaña.'}
+        if actividad and not ficha.get('asunto'):
+            ficha['asunto'] = (f'Términos de referencia para la contratación de {cargo[1].strip()}: ' if cargo else 'Términos de referencia: ') \
+                + actividad[1].strip(' .')
+            ficha['asunto'] = ficha['asunto'][:500]
+            evidencia['asunto'] = {'pagina': 1, 'linea': actividad[0][:500], 'origen': 'Denominación de la contratación'}
+
+
+# Documentos sin el código «TIPO N° 000-2023-SIGLAS»: el tipo sale de su título (o del nombre del PDF).
+TITULOS_SIN_CODIGO = (
+    (r'C?[EÉ]DULA\s+DE\s+NOTIFICACI[OÓ]N', 'Cédula de notificación'),
+    (r'SOLICITUD\s+DE\s+CERTIFICACI[OÓ]N\s+DE\s+CR[EÉ]DITO', 'Solicitud de certificación de crédito presupuestario'),
+    (r'ACTA\s+DE\s+\w', 'Acta'),
+    (r'CONSTANCIA\s+DE\s+\w', 'Constancia'),
+    (r'REPORTE\s+DE\s+ENTREGABLE', 'Reporte'),
+    (r'FORMATO\s+DE\s+FICHA', 'Formato'),
+    (r'^\W*(?:SOLICIT(?:O|AMOS)\b|SOLICITUD\b|SOLIGITO\b)|\bSOLIGITO\s*:', 'Solicitud'),
+)
+
+
+# Tipos que la lectura propone fuera de lectura.TIPOS: la API los registra en el catálogo para que la ficha
+# se pueda aprobar sin que el revisor tenga que crearlos a mano.
+TIPOS_RECONOCIDOS = frozenset({*TIPOS_CALIFICADOS, *(tipo for _, tipo in TITULOS_SIN_CODIGO), 'Correo electrónico',
+                               'Pedido de servicio', 'Pedido de compra', 'Orden de servicio', 'Orden de compra'})
+
+
+def _titulo_documento(paginas, original):
+    """(tipo, línea del título, página) del título del documento, o del nombre del PDF; None si no se reconoce."""
+    for numero, pagina in enumerate(paginas[:2], 1):
+        lineas = [l.strip() for l in (pagina or '').splitlines() if l.strip()]
+        for i, linea in enumerate(lineas[:25]):
+            for patron, tipo in TITULOS_SIN_CODIGO:
+                if re.search(patron, linea, re.I) and (tipo != 'Solicitud' or i < 15):
+                    return tipo, linea, numero, lineas[i:i + 4]
+    nombre = Path(original).stem
+    if paginas and re.search(r'me\s+presento\s+y\s+expongo|con\s+el\s+debido\s+respeto\s+me\s+presento', paginas[0], re.I):
+        # Solicitud de un administrado (formulario llenado a mano): el asunto es el que puso quien archivó.
+        return 'Solicitud', nombre, None, [nombre]
+    for patron, tipo in TITULOS_SIN_CODIGO:
+        if re.search(patron, nombre, re.I):
+            return tipo, nombre, None, [nombre]
+    return None
+
+
+def _oracion(texto):
+    texto = ' '.join(str(texto).split()).strip(' .:-–—')
+    return texto[:1].upper() + texto[1:].lower() if texto.isupper() else texto
+
+
+def completar_por_titulo(ficha, evidencia, original, paginas):
+    """Cédulas de notificación, actas, constancias, solicitudes, reportes, fe de erratas y el informe de los
+    100 días: documentos sin código que antes quedaban con la ficha vacía."""
+    texto = '\n'.join(paginas[:2]) if paginas else ''
+    plano = ' '.join(texto.split())
+    revisar = {'requiere_revision': True}
+    # Fe de erratas: su ficha es la del documento que corrige (así se vincula a él al aprobarla).
+    if re.search(r'^\W*FE\s+DE\s+ERRATAS\b', texto, re.I | re.M) or normalizar(Path(original).stem).startswith('fe de erratas'):
+        if not ficha.get('tipo') and (citado := re.search(rf'(?:integraci[oó]n|correcci[oó]n|rectificaci[oó]n)\s+(?:en|de)\s+la\s+'
+                                                          rf'((?:{PATRON_TIPOS})(?:\s+de\s+[\w ]+?)?\s+N\W{{0,3}}\s*\d+\s*-\s*20\d\d[\w/.\-]*)', plano, re.I)):
+            if codigo := leer_encabezado(citado[1]):
+                for campo, valor in zip(('tipo', 'numero', 'anio', 'siglas'), codigo):
+                    if valor:
+                        ficha[campo] = valor
+                        evidencia[campo] = {'pagina': 1, 'linea': citado[0], 'origen': 'Documento que corrige la fe de erratas'}
+                ficha.setdefault('asunto', f'Fe de erratas de la {" ".join(citado[1].split())}')
+                evidencia.setdefault('asunto', {'pagina': 1, 'linea': citado[0], 'origen': 'Documento que corrige la fe de erratas'})
+                if re.search(r'GM|G\.M', codigo[3] or ''):
+                    ficha.setdefault('remitente', TAMBURCO_GM)
+                    ficha['movimiento'] = 'Emitido'
+                    evidencia['movimiento'] = {'pagina': 1, 'linea': citado[1], 'origen': 'Corrige una resolución de la Gerencia Municipal'}
+        return
+    # Informe de los primeros 100 días de gestión (carátula sin número ni fecha).
+    if not ficha.get('tipo') and re.search(r'\b100\s*d[ií]as\s+de\s+gesti[oó]n|informe\s+de\s+los\s+primeros\s+10', texto[:600] + ' ' + original, re.I) \
+            and not re.search(rf'^\W*(?:{PATRON_TIPOS})\s+N', texto[:1500], re.I | re.M):
+        ficha.update(tipo='Informe', asunto='Informe de los primeros 100 días de gestión (gestión municipal 2023-2026)')
+        evidencia['tipo'] = {'pagina': 1, 'linea': 'Informe de los primeros 100 días de gestión', 'origen': 'Carátula del documento'}
+        evidencia['asunto'] = dict(evidencia['tipo'])
+        if re.search(r'abril\s+del?\s+2023|gesti[oó]n\s+20[27]3', texto, re.I) or '2023' in plano:
+            ficha.setdefault('anio', 2023)
+            evidencia.setdefault('anio', {'pagina': 2, 'linea': 'Gestión 2023-2026; datos al 30 de abril del 2023', 'origen': 'Contenido del informe'})
+        ficha.setdefault('remitente', 'Municipalidad Distrital de Tamburco')
+        evidencia.setdefault('remitente', {'pagina': 2, 'linea': 'Exposición del Gerente general', 'origen': 'Informe institucional; confirmar quién lo firma', **revisar})
+        ficha['movimiento'] = 'Emitido'
+        evidencia['movimiento'] = {'origen': 'Informe de la propia municipalidad', 'linea': 'Informe de los primeros 100 días de gestión', **revisar}
+        evidencia['numero'] = {'no_identificado': True, 'linea': 'El informe no tiene número impreso en la carátula ni en sus páginas.'}
+        evidencia['fecha'] = {'no_identificado': True, 'linea': 'El informe no tiene fecha escrita; los datos llegan al 30 de abril del 2023.'}
+        return
+    if ficha.get('tipo'):
+        return
+    # Correo electrónico impreso: «Asunto» en la primera línea, «De Nombre <correo@…>», «Fecha 2023-05-22 22:19».
+    if paginas and (de := re.search(r'^\s*De\s+([^<\n]+?)\s*<[^>\n]*?(?:@|\(B)([\w.]+)>', paginas[0], re.M)) and re.search(r'^\s*Destinatario\b', paginas[0], re.M):
+        antes = [l.strip() for l in paginas[0][:de.start()].splitlines() if len(l.strip()) > 8 and not re.search(r'https?:|\.gob\.pe/|www\.', l)]
+        ficha['tipo'] = 'Correo electrónico'
+        evidencia['tipo'] = {'pagina': 1, 'linea': de[0].strip(), 'origen': 'Correo electrónico impreso'}
+        dominio = {'contraloria.gob.pe': 'Contraloría General de la República'}.get(de[2].lower(), de[2])
+        ficha['remitente'] = f"{' '.join(de[1].split())} - {dominio}"
+        evidencia['remitente'] = {'pagina': 1, 'linea': de[0].strip()}
+        if antes:
+            ficha['asunto'] = limpiar_asunto_ocr(antes[-1])[:500]
+            evidencia['asunto'] = {'pagina': 1, 'linea': antes[-1]}
+        if f := re.search(r'^\s*Fecha\s+(20\d\d)-(\d\d)-(\d\d)', paginas[0], re.M):
+            ficha['fecha'], ficha['anio'] = f'{f[1]}-{f[2]}-{f[3]}', int(f[1])
+            evidencia['fecha'] = evidencia['anio'] = {'pagina': 1, 'linea': f[0].strip()}
+        evidencia['numero'] = {'no_identificado': True, 'linea': 'Un correo electrónico no tiene número de documento.'}
+        return
+    hallado = _titulo_documento(paginas, original)
+    if not hallado:
+        # Carta sin título ni código (invitaciones, cartas de terceros): tiene «Asunto» y va dirigida a alguien.
+        if ficha.get('asunto') and (ficha.get('destinatario') or ficha.get('remitente')):
+            ficha['tipo'] = 'Carta'
+            evidencia['tipo'] = {'pagina': 1, 'linea': ficha['asunto'][:200], 'origen': 'Carta sin número: tiene asunto y destinatario', **revisar}
+            evidencia['numero'] = {'no_identificado': True, 'linea': 'La carta no tiene número impreso.'}
+        return
+    tipo, linea, pagina, siguientes = hallado
+    ficha['tipo'] = tipo
+    evidencia['tipo'] = {'pagina': pagina, 'linea': linea[:500], 'origen': 'Título del documento' if pagina else 'Nombre del PDF'}
+    if tipo == 'Cédula de notificación':
+        # Ministerio Público: «NOTIFICACION N° 00012-2023», «NOMBRE: …», «Fecha de Emisión: …», «MATERIA: …».
+        if n := re.search(r'NOTIFICACI[OÓ]N\s+N\W{0,3}\s*(\d{3,6})\s*-\s*(20\d\d)', texto, re.I):
+            ficha['numero'], ficha['anio'] = n[1], int(n[2])
+            evidencia['numero'] = evidencia['anio'] = {'pagina': 1, 'linea': n[0]}
+        if f := re.search(r'Fecha\s+de\s+Emisi[oó]n\s*:\s*([^\n]+)', texto, re.I):
+            try:
+                ficha['fecha'] = fecha_documental(f[1])
+                evidencia['fecha'] = {'pagina': 1, 'linea': f[0]}
+            except ValueError:
+                pass
+        if d := re.search(r'NOMBRE\s*:\s*([A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ ]{5,60}?)(?=\s+[a-z]|\s*$)', texto, re.M):
+            cargo = re.search(r'DIRECCI[OÓ]N\s*:.*?\(\s*((?:GERENTE|JEF[EA])[^)]*?)(?:\s+DE\s+LA\s*$|\))', texto, re.I | re.S | re.M)
+            # «(GERENTE DE DE TAMBURCO)», «(GERENTE DELAM YUNIIRALIDAD…)»: el cargo es el de Gerente Municipal.
+            cargo = 'GERENTE MUNICIPAL' if cargo and cargo[1].upper().startswith('GERENTE') else (' '.join(cargo[1].split()) if cargo else '')
+            ficha['destinatario'] = d[1].strip() + (f' · {cargo}' if cargo else '')
+            evidencia['destinatario'] = {'pagina': 1, 'linea': d[0]}
+        fiscalia = re.search(r'(Fisca\s?l[ií]a\s+Provincial\s+Penal\s+De\s+Abancay\s*-\s*\w+\s+DESPACHO)', texto, re.I)
+        despacho = re.sub(r'(?i)fisca\s?l[ií]a', 'Fiscalía', ' '.join(fiscalia[1].split())) if fiscalia else 'Fiscalía de la Nación'
+        ficha['remitente'] = 'Ministerio Público - ' + despacho
+        evidencia['remitente'] = {'pagina': 1, 'linea': fiscalia[0] if fiscalia else 'MINISTERIO PÚBLICO - FISCALÍA DE LA NACIÓN'}
+        materia = re.search(r'MATERIA\s*:\s*([^\n]+)', texto)
+        finalidad = re.search(r'FINALIDAD\s*:\s*([^\n]+)', texto)
+        # Lo que sigue al dato en la misma línea es el sello del cargo («Preliminar eb Y LR», «autoridad NN»).
+        sin_sello = lambda valor: re.sub(r'(?:\s+\S{1,2})+\s*$', '', limpiar_asunto_ocr(valor))
+        partes = [f'Finalidad: {sin_sello(finalidad[1])}' if finalidad else '', f'materia: {sin_sello(materia[1])}' if materia else '']
+        ficha['asunto'] = ('Notificación fiscal. ' + '; '.join(p for p in partes if p)).strip()[:500]
+        evidencia['asunto'] = {'pagina': 1, 'linea': ' / '.join(m[0] for m in (finalidad, materia) if m)}
+        ficha['movimiento'] = 'Recibido'
+        evidencia['movimiento'] = {'pagina': 1, 'linea': ficha['remitente'], 'origen': 'Notificación del Ministerio Público'}
+        return
+    if tipo == 'Solicitud de certificación de crédito presupuestario':
+        if n := re.search(r'Nro\s+CCMN\s*:\s*(\d{3,8})', texto, re.I):
+            ficha['numero'] = n[1]
+            evidencia['numero'] = {'pagina': 1, 'linea': n[0]}
+        if s := re.search(r'S[ií]ntesis\s+de\s+Especificaciones\s+T[eé]cnicas\s*:\s*([^\n]+)', texto, re.I):
+            ficha['asunto'] = f'Certificación de crédito presupuestario: {_oracion(s[1])}'[:500]
+            evidencia['asunto'] = {'pagina': 1, 'linea': s[0]}
+    # Número del título («ACTA DE ENTREGA DE CARGO N° 01-2023», «Numero de Documento 0001-2023»).
+    if not ficha.get('numero') and (n := re.search(r'\bN(?:[uú]mero\s+de\s+Documento|\W{1,3})\s*(\d{1,6})(?:\s*-\s*(20\d\d))?',
+                                                    ' '.join([linea, *siguientes[:2]]) if pagina else linea, re.I)):
+        ficha['numero'] = n[1]
+        evidencia['numero'] = {'pagina': pagina, 'linea': n[0], 'origen': 'Número del título del documento'}
+        if n[2] and not ficha.get('anio'):
+            ficha['anio'] = int(n[2])
+    if not ficha.get('asunto'):
+        if pagina:
+            # El título puede seguir en las líneas de abajo («ACTA DE APOYO … ENTRE PROVIAS NACIONAL - / ZONAL … / TAMBURCO.»).
+            bloque = [linea]
+            for siguiente in siguientes[1:]:
+                if re.match(r'^[A-ZÁÉÍÓÚÑ0-9 ,.\-–—/()“”"]{4,}$', siguiente) and not re.search(r'\b(?:SE[ÑN]OR|USUARIO|NOMBRE)\b', siguiente):
+                    bloque.append(siguiente)
+                else:
+                    break
+            asunto = _oracion(re.sub(r'\s*N\W{0,3}\s*\d.*$', '', ' '.join(bloque))) if tipo != 'Solicitud' else \
+                _oracion(re.sub(r'^\W*SOLICIT(?:O|AMOS|UD)\s*:?\s*', '', re.sub(r'\s*/\s*', ' ', ' '.join(bloque)), flags=re.I))
+            if len(asunto) < 25 and len(Path(original).stem) > len(asunto):
+                # Título genérico («Constancia de Recepción»): el nombre del PDF lo precisa («… de visita Electro Sur»).
+                asunto = _oracion(re.sub(r'\s*(?:N\W{0,3}\s*)?\d[\d\s-]*$', '', Path(original).stem))
+        else:
+            asunto = _oracion(re.sub(r'\s*N[°º]?\s*\d.*$', '', linea))
+        if pagina and asunto != _oracion(Path(original).stem):
+            asunto = limpiar_asunto_ocr(asunto)
+            if re.search(r'\.\.|[^\w\s,.;:()\-–—/“”"]', asunto):
+                # Título escrito a mano e ilegible («SOLIGITO: Agos 0... Vol nTaRio»): vale el nombre del PDF.
+                asunto, pagina = _oracion(Path(original).stem), None
+        if len(asunto) >= 8:
+            ficha['asunto'] = asunto[:500]
+            evidencia['asunto'] = {'pagina': pagina, 'linea': linea[:500], 'origen': 'Título del documento' if pagina else 'Nombre del PDF; confirmar', **({} if pagina else revisar)}
+    if not ficha.get('anio') and (a := re.search(r'\bA[ÑN]O\s*:?\s*(20\d\d)\b', texto, re.I)):
+        ficha['anio'] = int(a[1])
+        evidencia['anio'] = {'pagina': 1, 'linea': a[0]}
+    if not ficha.get('numero'):
+        evidencia['numero'] = {'no_identificado': True, 'linea': f'Este documento ({tipo.lower()}) no tiene número impreso.'}
+    if tipo == 'Constancia' and (propia := re.search(r'que\s+brinda\s+la\s+entidad\s+\d+\s*-\s*MUNICIPALIDAD\s+DISTRITAL\s+DE\s+TAMBURCO', plano, re.I)):
+        # Formato del aplicativo de control interno de la Contraloría que llena y firma la propia municipalidad.
+        ficha['movimiento'] = 'Emitido'
+        ficha.setdefault('remitente', 'Municipalidad Distrital de Tamburco')
+        evidencia['movimiento'] = {'pagina': 1, 'linea': propia[0], 'origen': 'Constancia que emite la propia municipalidad', **revisar}
+        evidencia.setdefault('remitente', {'pagina': 1, 'linea': propia[0], **revisar})
+    fecha =str(ficha.get('fecha') or '')
+    if re.fullmatch(r'\d{4}-\d\d-\d\d', fecha) and int(fecha[:4]) < anio_minimo_archivo():
+        # «… RESOLUCIÓN DIRECTORAL N° 2125-2021 … del 19 de Octubre del 2021»: es la fecha de un documento citado.
+        ficha.pop('fecha')
+        evidencia['fecha'] = {'no_identificado': True, 'requiere_revision': True,
+                              'linea': f'La única fecha legible ({fecha}) es de un documento citado; el documento no tiene fecha propia legible.'}
+
+
+def fecha_de_contenido(ficha, evidencia, paginas):
+    """Actas, formatos, constancias y reportes sin la línea «Tamburco, …» en la cabecera: su fecha está en
+    frases fijas propias del documento. Nunca se usa una fecha citada («de fecha…», «Resolución … del…»)."""
+    if ficha.get('fecha') or not paginas or normalizar(str(ficha.get('tipo') or '')) not in (
+            'acta', 'formato', 'constancia', 'reporte', 'carta', 'informe'):
+        return
+    meses = '|'.join([*MESES, 'setiembre'])
+    patrones = (
+        (rf'\bSiendo\b[^.]{{0,80}}?\bd[ií]a\s+(\d{{1,2}}\s+de\s+(?:{meses})\s+(?:de|del)\s+(?:19|20)\d\d)', 'Fecha en que se realizó el acto («Siendo … del día …»)'),
+        (rf'^\W*TAMBURCO\s*,?\s*(\d{{1,2}}\s+DE\s+(?:{meses})\s+DEL?\s+(?:19|20)\d\d)', 'Lugar y fecha al cierre del documento'),
+        (r'\bFECHA\s*:\s*(\d{1,2}\s*/\s*\d{1,2}\s*/\s*(?:19|20)\d\d)\b', 'Campo «FECHA» del formato'),
+        (r'Fecha\s+de\s+generaci[oó]n\s*:\s*(\d{1,2}/\d{1,2}/(?:19|20)\d\d)', 'Fecha de generación del formato en el aplicativo'),
+    )
+    for patron, origen in patrones:
+        for numero, pagina in enumerate(paginas, 1):
+            for m in re.finditer(patron, pagina or '', re.I | re.M):
+                antes = (pagina or '')[max(0, m.start() - 40):m.start()]
+                if re.search(r'\bde\s+fecha\b|\bnotificad[oa]\b|resoluci[oó]n', antes, re.I):
+                    continue
+                valor = re.sub(r'\s+', '', m[1]) if '/' in m[1] else m[1]
+                try:
+                    fecha = fecha_documental(valor)
+                except ValueError:
+                    continue
+                if not anio_minimo_archivo() <= int(fecha[:4]) <= date.today().year:
+                    continue
+                if ficha.get('anio') and abs(int(ficha['anio']) - int(fecha[:4])) > 1:
+                    continue
+                ficha['fecha'] = fecha
+                evidencia['fecha'] = {'pagina': numero, 'linea': m[0].strip()[:300], 'origen': origen + '; verificar en el PDF'}
+                if not ficha.get('anio'):
+                    ficha['anio'] = int(fecha[:4])
+                    evidencia['anio'] = {**evidencia['fecha'], 'origen': 'Año de la fecha del documento'}
+                return
+
+
+def documento_no_emitido(ficha, evidencia, paginas):
+    """Formato con número reservado pero sin contenido («NO SE EMITIDO», PARA y ASUNTO vacíos, cuerpo que
+    pasa de «me dirijo a usted,» a «Sin otro en particular»): se rotula así en vez de dejar la ficha vacía."""
+    if ficha.get('asunto') or not paginas:
+        return
+    texto = paginas[0] or ''
+    sin_cuerpo = re.search(r'me\s+dirijo\s+a\s+usted\s*,?\s*\n(?:\s*\S{0,6}\s*\n){0,3}\s*Sin\s+otro\s+en\s+particular', texto, re.I)
+    if re.search(r'\bNO\s+SE\s+EMITI', texto, re.I) or sin_cuerpo:
+        ficha['asunto'] = f'{ficha.get("tipo") or "Documento"} no emitido: número reservado sin contenido'
+        evidencia['asunto'] = {'pagina': 1, 'requiere_revision': True,
+                               'linea': (re.search(r'NO\s+SE\s+EMITI\w*', texto, re.I) or sin_cuerpo)[0][:200],
+                               'origen': 'El formato tiene PARA y ASUNTO vacíos; confirmar que el número no se usó'}
+        evidencia.setdefault('destinatario', {'no_identificado': True, 'linea': 'El formato no tiene destinatario.'})
+
+
+def completar_solicitud(ficha, evidencia, paginas):
+    """Solicitud (formulario o carta de un ciudadano): destinatario impreso, «Yo, … con DNI», sin siglas."""
+    if normalizar(str(ficha.get('tipo') or '')) != 'solicitud' or not paginas:
+        return
+    texto = '\n'.join(paginas[:2])
+    plano = ' '.join(texto.split())
+    # «SEÑOR ALCALDE DE LA MUNICIPALIDAD…», «Señor: GERENTE DE LA MUNICIPALIDAD…» (impreso en el formulario).
+    if not ficha.get('destinatario') and (a := re.search(r'^\W*SE[ÑN]OR\W{0,3}\s*((?:ALCALDE|GERENTE)\s+DE\s+LA\s+MUNICIPALIDAD\s+DISTRITAL\s+DE\s+TAMBURCO)',
+                                                         texto, re.I | re.M)):
+        ficha['destinatario'] = ' '.join(a[1].split()).upper()
+        evidencia['destinatario'] = {'pagina': 1, 'linea': a[0].strip()}
+    # Carta mecanografiada: «Yo, Jericó Madera Dorado identificada con DNI Nº 48573856 …».
+    if not ficha.get('remitente') and (y := re.search(r'\bYo,?\s+([A-ZÁÉÍÓÚÑ][a-záéíóúñ]+(?:\s+[A-ZÁÉÍÓÚÑ][a-záéíóúñ]+){1,4}),?\s+'
+                                                      r'identificad[oa]\s+con\s+DNI\s*N\W{0,2}\s*(\d{8})', plano)):
+        ficha['remitente'] = f'{y[1]} · DNI {y[2]}'
+        evidencia['remitente'] = {'pagina': 1, 'linea': y[0]}
+    if not ficha.get('siglas'):
+        evidencia['siglas'] = {'no_identificado': True, 'linea': 'Solicitud de un ciudadano: no lleva siglas de oficina.'}
+    if ficha.get('fecha') and re.search(r'\bdesde\s+el\b|\bhasta\s+el\b|\bcesad[oa]\b|\bde\s+fecha\b|\bmediante\b',
+                                        str(evidencia.get('fecha', {}).get('linea') or ''), re.I):
+        # «…de Tamburco desde el 03 de enero del 2023 hasta…»: es una fecha citada en el texto, no la de la solicitud.
+        ficha.pop('fecha')
+        evidencia['fecha'] = {'no_identificado': True, 'linea': 'La única fecha leída es una citada en el texto; la solicitud no tiene fecha legible propia.'}
+
+
 def completar_desde_archivo(ficha, evidencia, original, origen, paginas=(), permitir_contexto=False):
     sugerencia, _ = sugerir([Path(original).stem])
     if not sugerencia.get('tipo') and (desde_carpeta := tipo_desde_carpeta(original, origen)):
@@ -768,7 +1415,18 @@ def completar_desde_archivo(ficha, evidencia, original, origen, paginas=(), perm
         if not ficha.get('tipo') or ficha.get('tipo') == 'Otro':
             ficha['tipo'] = tipo
             evidencia['tipo'] = {'origen': f'Nombre de la carpeta «{carpeta}»', 'linea': original, 'desde_carpeta': True}
-    if paginas and (normalizar(str(ficha.get('tipo') or '')).startswith(('orden de servicio', 'orden de compra'))
+    titulo = sugerencia.get('tipo')
+    if titulo and ficha.get('tipo') and normalizar(titulo) != normalizar(ficha['tipo']) and paginas \
+            and re.search(r'^\W*' + r'\s+'.join(map(re.escape, normalizar(titulo).split())) + r'\b', normalizar(paginas[0][:2500]), re.M):
+        # «CERTIFICADO DOMICILIARIO» es el título y el «INFORME N° 51-2023-…» leído arriba es el informe
+        # policial que cita: vale el tipo del título, que coincide con el nombre del PDF.
+        leido = f"{ficha.get('tipo')} {ficha.get('numero') or ''}".strip()
+        for campo in ('tipo', 'numero', 'anio', 'siglas'):
+            ficha.pop(campo, None)
+            if sugerencia.get(campo):
+                ficha[campo] = sugerencia[campo]
+                evidencia[campo] = {'origen': f'Título del documento y nombre del PDF (se había leído «{leido}», un documento citado)', 'linea': original}
+    if paginas and (normalizar(str(ficha.get('tipo') or '')).startswith(('orden de servicio', 'orden de compra', 'pedido de'))
                     or es_documento_siga(paginas)):
         completar_orden_siga(ficha, evidencia, paginas, sugerencia.get('numero'))
     for campo in ("tipo", "numero", "anio", "siglas"):
@@ -782,11 +1440,16 @@ def completar_desde_archivo(ficha, evidencia, original, origen, paginas=(), perm
                 clave=re.sub(r'[^a-z0-9]','',normalizar(str(valor)))
                 return clave.lstrip('0') or '0' if campo=='numero' else clave
             if canon(ficha[campo]) != canon(sugerencia[campo]) and (
-                    (campo == 'numero' and digitos_confundibles(ficha[campo], sugerencia[campo], CONFUSION_CODIGO)
+                    (campo == 'numero' and (digitos_confundibles(ficha[campo], sugerencia[campo], CONFUSION_CODIGO)
+                                            or ceros_mal_leidos(ficha[campo], sugerencia[campo])
+                                            # «0076-A»: la letra se añadió a mano junto al número y el OCR no la ve.
+                                            or re.fullmatch(re.escape(str(ficha[campo])) + r'-[A-Za-z]', str(sugerencia[campo])))
                      and evidencia.get('numero', {}).get('validacion') != 'consenso_ocr')
                     # Año imposible (2924) o con dígitos confundidos (2O24, 2D24): vale el del nombre.
-                    or (campo == 'anio' and (not 1900 <= int(re.sub(r'\D', '', str(ficha[campo])) or 0) <= date.today().year + 1
-                                             or digitos_confundibles(ficha[campo], sugerencia[campo])
+                    or (campo == 'anio' and (not anio_minimo_archivo() <= int(re.sub(r'\D', '', str(ficha[campo])) or 0) <= date.today().year + 1
+                                             # (salvo que la fecha escrita del documento confirme el año leído)
+                                             or (digitos_confundibles(ficha[campo], sugerencia[campo])
+                                                 and str(ficha.get('fecha') or '')[:4] != str(ficha[campo]))
                                              # La fecha del documento y el nombre del PDF coinciden entre sí.
                                              or str(ficha.get('fecha') or '')[:4] == str(sugerencia[campo])))
                     # Siglas con letras confundidas (S.M-MDT por G.M-MDT): misma forma, 1-2 letras distintas.
@@ -806,6 +1469,10 @@ def completar_desde_archivo(ficha, evidencia, original, origen, paginas=(), perm
                 evidencia['numero'] = {**evidencia['numero'], 'validacion': 'confirmado_por_nombre',
                                        'origen': 'Lectura del PDF confirmada por el nombre del archivo'}
                 evidencia['numero'].pop('requiere_revision', None)
+            elif campo == 'siglas' and set(re.findall(r'[A-Z0-9]+', str(sugerencia[campo]).upper())) \
+                    <= set(re.findall(r'[A-Z0-9]+', str(ficha[campo]).upper())):
+                # «MDT-GM» en el nombre y «MDT/GM/FCD» en el documento: el documento solo añade las iniciales.
+                pass
             elif canon(ficha[campo]) != canon(sugerencia[campo]):
                 evidencia.setdefault(campo,{})['requiere_revision']=True
                 evidencia[campo]['motivo']='El nombre del archivo y la lectura del PDF no coinciden; verifica el original.'
@@ -828,6 +1495,34 @@ def completar_desde_archivo(ficha, evidencia, original, origen, paginas=(), perm
                                                 f'se usa el año del número'}
             except ValueError:  # 29 de febrero en un año no bisiesto: se deja para revisión
                 pass
+    # «07 de diciembre del 20123»: un año anterior al archivo en la fecha es un dígito doblado o
+    # confundido; el documento es del año de su código.
+    fecha_texto = str(ficha.get('fecha') or '')
+    if re.fullmatch(r'\d{4}-\d{2}-\d{2}', fecha_texto) and ficha.get('anio') \
+            and int(fecha_texto[:4]) < anio_minimo_archivo() <= int(ficha['anio']) \
+            and re.search(r'(?<!\d)(?:19|20)\d{3}(?!\d)', str(evidencia.get('fecha', {}).get('linea') or '')):
+        # Solo con un año de cinco dígitos en el papel; una fecha antigua legible (2002) queda para revisar.
+        try:
+            ficha['fecha'] = date(int(ficha['anio']), int(fecha_texto[5:7]), int(fecha_texto[8:10])).isoformat()
+            evidencia['fecha'] = {**evidencia.get('fecha', {}), 'corregido_por_nombre': True,
+                                  'origen': f'Fecha con el año del código (el OCR leyó «{fecha_texto[:4]}», anterior al archivo)'}
+        except ValueError:
+            pass
+    completar_documento_especial(ficha, evidencia, paginas)
+    if paginas and not ficha.get('tipo') and es_documento_siga(paginas) \
+            and (clase := re.search(r'^[ \t]*(PEDIDO\s+DE\s+(?:SERVICIO|COMPRA)|ORDEN\s+DE\s+(?:SERVICIO|COMPRA))\b', paginas[0][:1500], re.I | re.M)):
+        ficha['tipo'] = ' '.join(clase[1].split()).capitalize()
+        evidencia['tipo'] = {'pagina': 1, 'linea': clase[0].strip(), 'origen': 'Título del formato del SIGA'}
+    completar_por_titulo(ficha, evidencia, original, paginas)
+    completar_solicitud(ficha, evidencia, paginas)
+    fecha_de_contenido(ficha, evidencia, paginas)
+    documento_no_emitido(ficha, evidencia, paginas)
+    # Documentos sin año en el código (certificados, pedidos del SIGA): el año es el de su fecha.
+    fecha_texto = str(ficha.get('fecha') or '')
+    if not ficha.get('anio') and re.fullmatch(r'\d{4}-\d{2}-\d{2}', fecha_texto) \
+            and anio_minimo_archivo() <= int(fecha_texto[:4]) <= date.today().year + 1:
+        ficha['anio'] = int(fecha_texto[:4])
+        evidencia['anio'] = {'origen': 'Año de la fecha del documento (el código no lleva año)', 'linea': fecha_texto}
     # Siglas sin espacios ni puntuación suelta del OCR: «MDT/ GM.» -> «MDT/GM».
     if ficha.get('siglas'):
         ficha['siglas'] = re.sub(r'\s*([/.\-])\s*', r'\1', str(ficha['siglas'])).strip(' .,;:')
@@ -883,12 +1578,90 @@ def completar_desde_archivo(ficha, evidencia, original, origen, paginas=(), perm
             and re.search(r'(?:^|[^a-z0-9])gm(?:$|[^a-z0-9])', re.sub(r'g\s*\.\s*m\s*\.?', 'gm', normalizar(ficha['siglas']))):
         ficha['remitente'] = 'Gerencia Municipal - Municipalidad Distrital de Tamburco'
         evidencia['remitente'] = {'origen': 'Sigla G.M del código del documento (emitido por Gerencia Municipal)', 'linea': ficha['siglas']}
+    if not ficha.get('remitente') and paginas and ficha.get('movimiento') != 'Emitido' \
+            and (entidad := remitente_membrete(ficha, paginas)):
+        ficha['remitente'] = entidad
+        evidencia['remitente'] = {'pagina': 1, 'origen': 'Entidad del membrete o de las siglas del código (la firma no se leyó)',
+                                  'linea': entidad}
+    if not ficha.get('movimiento') and paginas and any(ficha.get(c) for c in ('tipo', 'asunto', 'remitente')):
+        # El archivo es el de la Gerencia Municipal: lo que no emite la Gerencia (sin sigla GM ni su firma) lo recibe.
+        externo = bool(ficha.get('remitente')) and not re.search(r'gerencia\s+municipal|gerente\s+municipal|choque\s+durand',
+                                                                normalizar(ficha['remitente']))
+        dirigido = re.search(r'alcalde|gerente|gerencia|choque\s+durand|silva\s+campos|municipalidad', normalizar(ficha.get('destinatario') or ''))
+        ficha['movimiento'] = 'Recibido'
+        evidencia['movimiento'] = {'origen': 'No lo emite la Gerencia Municipal: documento recibido',
+                                   'linea': ficha.get('remitente') or ficha.get('siglas') or ''}
+        if not (externo and dirigido):
+            evidencia['movimiento']['requiere_revision'] = True
+            evidencia['movimiento']['motivo'] = 'Confirma si la Gerencia lo recibió o lo emitió.'
+    if not ficha.get('tipo') and ficha.get('asunto') and ficha.get('remitente') and paginas:
+        # Carta de una entidad externa sin número (membrete + asunto): se propone «Carta» para revisar.
+        ficha['tipo'] = 'Carta'
+        evidencia['tipo'] = {'pagina': 1, 'linea': ficha['asunto'][:200], 'origen': 'Carta sin número: tiene membrete y asunto',
+                             'requiere_revision': True}
+        evidencia.setdefault('numero', {'no_identificado': True, 'linea': 'La carta no tiene número impreso.'})
+    for campo in ('remitente', 'destinatario'):
+        if ficha.get(campo) and (limpio := recortar_ruido_personas(ficha[campo])) != ficha[campo] and limpio:
+            ficha[campo] = limpio
     # Funcionarios conocidos: se corrige el nombre y se quitan restos del sello «RECIBIDO».
     for campo in ('remitente', 'destinatario'):
         if ficha.get(campo) and (limpio := normalizar_personas(ficha[campo])) != ficha[campo]:
             ficha[campo] = limpio
             evidencia.setdefault(campo, {})['normalizado'] = 'Nombre y cargo corregidos con el directorio de funcionarios'
     return ficha, evidencia
+
+
+PARTICULAS = {'de', 'la', 'el', 'y', 'e', 'del', 'al', 'las', 'los', 'en', 'a'}
+# Entidades externas reconocibles por su membrete o por las siglas del código: (patrón, remitente).
+MEMBRETES = (
+    (r'OCI[-\s]?0?347|[OÓ]rgano\s+de\s+Contro[l!]\s+Institucional', 'Órgano de Control Institucional - Contraloría General de la República'),
+    (r'CONTRAL[OÓ]R[IÍ]A|\bCG/GRAP\b', 'Gerencia Regional de Control de Apurímac - Contraloría General de la República'),
+    (r'^EF/|Ministerio\s+de\s+Econom[ií]a', 'Ministerio de Economía y Finanzas'),
+    (r'UNIVERSIDAD\s+NACIONAL\s+MICAELA\s+BASTIDAS|UNAMBA', 'Universidad Nacional Micaela Bastidas de Apurímac (UNAMBA)'),
+    (r'Estudios\s+Definitivos', 'Sub Gerencia de Estudios Definitivos - Gobierno Regional de Apurímac'),
+    (r'DIRCOCOR|Contra\s+la\s+Corrupci[oó]n\s+de\s+la\s+PNP', 'Policía Nacional del Perú - DIRCOCOR (Dpto. de Investigación Contra la Corrupción Apurímac)'),
+    (r'DIRINCRI|DIVINCRI', 'Policía Nacional del Perú - DIVINCRI Apurímac'),
+    (r'\bMP-FN\b|Fiscal[ií]a\s+Provincial', 'Ministerio Público - Fiscalía'),
+    (r'GFP\s+Subnacional', 'Programa GFP Subnacional - Cooperación Suiza (SECO)'),
+    (r'PROVIAS', 'Provías Nacional - Ministerio de Transportes y Comunicaciones'),
+    (r'ELECTRO\s*SUR', 'Electro Sur Este S.A.A.'),
+)
+
+
+def remitente_membrete(ficha, paginas):
+    """Entidad que emite un oficio externo, por su membrete o las siglas del código; None si no se reconoce."""
+    texto = '\n'.join((paginas[0] if paginas else '').splitlines()[:18])
+    for patron, entidad in MEMBRETES:
+        if re.search(patron, str(ficha.get('siglas') or ''), re.I) or re.search(patron, texto, re.I | re.M):
+            return entidad
+    if empresa := re.search(r'^\s*([A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ&.\s]{6,80}?(?:S\.?A\.?C|S\.?R\.?L|E\.?I\.?R\.?L|S\.?A)\.?)\s*$\s*^\s*RUC\s*:?\s*(\d{11})',
+                            texto, re.M):
+        return f"{' '.join(empresa[1].split())} (RUC {empresa[2]})"
+    return None
+
+
+def recortar_ruido_personas(valor):
+    """«Raúl Silva Campos e. 16 EE 2072. Sue. a» → «Raúl Silva Campos»; «CAP. MICHAEL VALVERDE ROJAS. Ref. (056 …»
+    → «CAP. MICHAEL VALVERDE ROJAS»: lo que sigue al nombre es el sello de recepción encima del texto.
+    Se corta en el primer número, signo raro o par de fragmentos cortos; los cargos («· JEFE DE …») se conservan."""
+    def recortar(parte):
+        palabras, cortas = parte.split(), 0
+        for i, palabra in enumerate(palabras):
+            limpia = palabra.strip('.,;:')
+            if i >= 2 and (re.search(r'\d|[|¡!\[\]{}<>$%=_¿]', palabra) and not re.fullmatch(r'N[°º]?|\d[°º]?|\d{8,11}', limpia)
+                           or re.fullmatch(r'Ref|Fecha|Firma|Hora|Folio|irecha|lrecha|Reg', limpia, re.I)
+                           # «… Tamburco Os: Cargon/dZS»: rótulo corto con dos puntos del sello de recepción.
+                           or re.fullmatch(r'[A-Za-z]{1,3}:', palabra) or re.search(r'[a-z]/[a-z]|[a-z][A-Z]{2}', palabra)):
+                return ' '.join(palabras[:i])
+            cortas = cortas + 1 if (len(limpia) <= 2 and limpia.lower() not in PARTICULAS and not re.fullmatch(r'[A-Z]\.?', palabra)) else 0
+            if i >= 2 and cortas >= 2:
+                return ' '.join(palabras[:i - 1])
+        return parte
+    personas = []
+    for persona in str(valor).split('; '):
+        partes = [recortar(p.strip()).strip(' ,;:·-–—|') for p in persona.split(' · ')]
+        personas.append(' · '.join(p for p in partes if p))
+    return '; '.join(p for p in personas if p)
 
 
 def identificar_movimiento(ficha, evidencia, paginas, origen):
@@ -957,6 +1730,16 @@ def identificar_movimiento(ficha, evidencia, paginas, origen):
         evidencia['movimiento'] = {'origen': fuente, 'linea': linea[:500]}
 
 
+def carpeta_modelos_ocr():
+    """Modelos de Tesseract del sistema (español e inglés «fast»): los mismos en Windows y en el servidor, para que
+    el OCR lea igual en todas partes. backend/tessdata viaja con el código; backend/data/tessdata es la ubicación
+    anterior y sigue valiendo."""
+    for carpeta in (Path(__file__).parent / 'tessdata', Path(__file__).parent / 'data' / 'tessdata'):
+        if (carpeta / 'spa.traineddata').is_file():
+            return carpeta
+    return Path(__file__).parent / 'tessdata'
+
+
 def tesseract_ejecutable():
     configurado = os.getenv("TESSERACT_CMD")
     if configurado:
@@ -1016,7 +1799,7 @@ def leer_pdf(contenido):
     imagenes = None
     restante = MAX_TEXTO_TOTAL
     total_paginas = len(pdf.pages)
-    limite_tiempo = time.monotonic() + MAX_SEGUNDOS_LECTURA
+    limite_tiempo = time.monotonic() + MAX_SEGUNDOS_LECTURA + SEGUNDOS_POR_PAGINA * max(0, min(total_paginas, MAX_PAGINAS) - 1)
     tesseract = tesseract_ejecutable()
     ocr_disponible = bool(tesseract)
     titulo_detectado = desde_pdf(pdf.pages[0])
@@ -1221,6 +2004,18 @@ def leer_pdf(contenido):
                 avisos.append(f"El texto indexado de la página {indice + 1} se recortó.")
             paginas.append(texto[:limite])
             restante -= len(paginas[-1])
+        # Contratos: la fecha está en la línea de firma de la última página («Se suscribe… a los 7 días del mes
+        # de junio del año 2023»). Si el OCR normal la perdió (sellos, firma encima), se relee esa página en bloque.
+        ultima = len(paginas) - 1
+        if ultima > 0 and ocr_disponible and imagenes is not None \
+                and (re.search(r'suscribe|firman\s+por', paginas[ultima], re.I) or re.search(r'\bCONTRATO\b', paginas[0][:1500], re.I)) \
+                and not re.search(FECHA_FIRMA, _plano('\n'.join(paginas)), re.I):
+            try:
+                if (en_bloque := re.search(FECHA_FIRMA, _plano(reconocer_pagina(imagenes, ultima, 30, tesseract, psm=6)), re.I)):
+                    paginas[ultima] += (f'\nLínea de firma (relectura OCR): {en_bloque[0]}'
+                                        f'\nFecha de firma: {en_bloque[1]} de {en_bloque[2]} de {en_bloque[3]}')
+            except (RuntimeError, subprocess.SubprocessError, pypdfium2.PdfiumError, FileNotFoundError, ValueError):
+                pass
     finally:
         if imagenes is not None:
             for clave in [c for c in (*GIROS, *INCLINACIONES) if c[0] == id(imagenes)]:
@@ -1344,7 +2139,7 @@ def giro_pagina(documento, indice, tesseract, tiempo=20):
             ruta = Path(temporal) / f'giro{grados}.png'
             base.rotate(grados, expand=True).save(ruta)
             argumentos = [tesseract, str(ruta), 'stdout', '-l', 'spa', '--psm', '6']
-            modelos_locales = Path(__file__).parent / 'data' / 'tessdata'
+            modelos_locales = carpeta_modelos_ocr()
             if (modelos_locales / 'spa.traineddata').is_file():
                 argumentos.extend(['--tessdata-dir', str(modelos_locales)])
             try:
@@ -1364,7 +2159,7 @@ def giro_pagina(documento, indice, tesseract, tiempo=20):
 def _tesseract_imagen(imagen, tesseract, ruta, tiempo, *extra):
     imagen.save(ruta)
     argumentos = [tesseract, str(ruta), 'stdout', '-l', 'spa', *extra]
-    modelos_locales = Path(__file__).parent / 'data' / 'tessdata'
+    modelos_locales = carpeta_modelos_ocr()
     if (modelos_locales / 'spa.traineddata').is_file():
         argumentos.extend(['--tessdata-dir', str(modelos_locales)])
     return subprocess.run(argumentos, check=True, capture_output=True, timeout=max(1, tiempo),
@@ -1536,7 +2331,7 @@ def _ocr_zona(tesseract, imagen, argumentos, tiempo=15, idioma='spa'):
         ruta = Path(temporal) / 'zona.png'
         imagen.save(ruta)
         comando = [tesseract, str(ruta), 'stdout', '-l', idioma, *argumentos]
-        modelos_locales = Path(__file__).parent / 'data' / 'tessdata'
+        modelos_locales = carpeta_modelos_ocr()
         if (modelos_locales / f'{idioma}.traineddata').is_file():
             comando.extend(['--tessdata-dir', str(modelos_locales)])
         return subprocess.run(comando, check=True, capture_output=True, timeout=max(2, tiempo),
@@ -1989,7 +2784,7 @@ def reconocer_pagina(documento, indice, tiempo, tesseract, psm=None, cabecera=Fa
         argumentos = [tesseract, str(ruta), "stdout", "-l", "spa"]
         if psm is not None:
             argumentos.extend(['--psm', str(psm)])
-        modelos_locales = Path(__file__).parent / "data" / "tessdata"
+        modelos_locales = carpeta_modelos_ocr()
         if (modelos_locales / "spa.traineddata").is_file():
             argumentos.extend(["--tessdata-dir", str(modelos_locales)])
         if salida == 'box':
@@ -2005,7 +2800,299 @@ def reconocer_pagina(documento, indice, tiempo, tesseract, psm=None, cabecera=Fa
         return resultado.stdout.decode("utf-8", errors="replace")
 
 
-def buscar_faltantes(ficha, paginas, obtener_pdf, buscar_destinatario=True, con_ocr=True, transcribir=None):
+FRASES_FORMULARIO = re.compile(r'me\s+presento\s+y\s+expongo|Identificado\W{0,4}\s*con\s+DNI|Con\s+domicilio\s+legal|'
+                               r'adjunto\s+los\s+siguientes\s+documentos|Acceda\s+mi\s+petici|SOLICIT[OA]\s*:', re.I)
+
+
+def es_solicitud_de_administrado(ficha, paginas):
+    """Solicitud de un ciudadano (formulario municipal llenado a mano o carta «Solicito:»): no lleva número
+    ni siglas propias; sus datos están escritos a mano y en los sellos de recepción."""
+    texto = (list(paginas or []) or [''])[0]
+    frases = {normalizar(m[0])[:12] for m in FRASES_FORMULARIO.finditer(texto)}
+    tipo = normalizar(str(ficha.get('tipo') or ''))
+    return tipo == 'solicitud' or (not tipo and len(frases) >= 2)
+
+
+def _fecha_sello_texto(valor, anio=None):
+    """«10-02-23», «13 FEB 2023», «20 NOV. 2023» → fecha ISO o None."""
+    valor = str(valor or '').strip()
+    if m := re.search(r'\b(\d{1,2})\s*[-/.]\s*(\d{1,2})\s*[-/.]\s*(\d{2}|\d{4})\b', valor):
+        dia, mes, año = int(m[1]), int(m[2]), int(m[3])
+        año += 2000 if año < 100 else 0
+    elif m := re.search(r'\b(\d{1,2})\s*([A-Za-z]{3})[A-Za-z.]*\s*(\d{4})\b', valor):
+        meses = {normalizar(nombre)[:3]: i for i, nombre in enumerate(MESES, 1)} | {'set': 9}
+        if normalizar(m[2])[:3] not in meses:
+            return None
+        dia, mes, año = int(m[1]), meses[normalizar(m[2])[:3]], int(m[3])
+    else:
+        return None
+    try:
+        return date(año, mes, dia).isoformat()
+    except ValueError:
+        return None
+
+
+def validar_formulario(leido, anio=None):
+    """Valores que se pueden proponer de la lectura visual de una solicitud, con su evidencia.
+    La fecha escrita a mano solo se acepta si los sellos de recepción la confirman (recibida entre 0 y 60
+    días después); si no se lee, se propone la fecha del primer sello, rotulada como tal. El número es el
+    registro del sello de la Gerencia (la solicitud de un ciudadano no tiene número propio)."""
+    valores, evidencia = {}, {}
+    revisar = {'requiere_revision': True}
+    sellos = [(f, etiqueta, registro) for f, etiqueta, registro in (
+        (_fecha_sello_texto(leido.get('sello_alcaldia_fecha')), 'sello de recepción', leido.get('sello_alcaldia_registro')),
+        (_fecha_sello_texto(leido.get('sello_gerencia_fecha')), 'sello de recepción', leido.get('sello_gerencia_ref'))) if f]
+    escrita = None
+    texto = str(leido.get('fecha_escrita') or '').strip()
+    # «Tamburco 01 AGO 2023»: es el fechador del sello (mes abreviado en mayúsculas), no una fecha escrita.
+    if texto and not re.search(r'\b\d{1,2}\s+[A-Z]{3}\.?\s+\d{4}\b', texto):
+        try:
+            escrita = fecha_documental(texto)
+        except ValueError:
+            escrita = None
+    if escrita and (not anio or int(escrita[:4]) in (int(anio), int(anio) - 1)):
+        confirmada = [s for s in sellos if 0 <= (date.fromisoformat(s[0]) - date.fromisoformat(escrita)).days <= 60]
+        if confirmada or not sellos:
+            valores['fecha'] = escrita
+            evidencia['fecha'] = {'pagina': 1, 'linea': texto, 'origen': 'Fecha escrita a mano, leída por la IA local' +
+                                  (f'; coincide con el {confirmada[0][1]} ({confirmada[0][0]})' if confirmada else '; verificar en el PDF'),
+                                  **({} if confirmada else revisar)}
+    if 'fecha' not in valores and sellos:
+        primera = min(sellos)
+        if not anio or int(primera[0][:4]) == int(anio):
+            valores['fecha'] = primera[0]
+            evidencia['fecha'] = {'pagina': 1, 'linea': f'{primera[1]}: {primera[0]}',
+                                  'origen': 'La fecha escrita no se lee: se usa la del primer sello de recepción; verificar', **revisar}
+    nombre = ' '.join(re.sub(r'[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ\s]', ' ', str(leido.get('nombre_solicitante') or '')).split())
+    if 2 <= len(nombre.split()) <= 6:
+        dni = re.sub(r'\D', '', str(leido.get('dni') or ''))
+        valores['remitente'] = nombre.title() + (f' · DNI {dni}' if len(dni) == 8 else '')
+        evidencia['remitente'] = {'pagina': 1, 'linea': f"Yo {leido.get('nombre_solicitante')}" + (f" — DNI {leido.get('dni')}" if dni else ''),
+                                  'origen': 'Nombre escrito a mano, leído por la IA local; verificar la ortografía', **revisar}
+    solicito = limpiar_asunto_ocr(' '.join(str(leido.get('solicito') or '').split()))
+    if len(solicito) >= 6:
+        valores['asunto'] = (lambda a: a[:1].upper() + a[1:])(_oracion(solicito))[:500]
+        evidencia['asunto'] = {'pagina': 1, 'linea': f'SOLICITO: {solicito}', 'origen': 'Lo que se solicita, leído por la IA local', **revisar}
+    for registro, etiqueta in ((leido.get('sello_gerencia_ref'), 'Ref. N° del sello de recepción de la Gerencia Municipal'),
+                               (leido.get('sello_alcaldia_registro'), 'N° de registro del sello de recepción de Alcaldía / Mesa de Partes')):
+        if m := re.match(r'\D{0,6}(\d{2,6})\b', str(registro or '')):
+            valores['numero'] = m[1]
+            evidencia['numero'] = {'pagina': 1, 'linea': f'{etiqueta}: {registro}', 'registro_recepcion': True,
+                                   'origen': f'La solicitud no tiene número propio: se usa el {etiqueta}; verificar en el PDF', **revisar}
+            break
+    evidencia['siglas'] = {'no_identificado': True, 'linea': 'Solicitud de un ciudadano: no lleva siglas de oficina.'}
+    return valores, evidencia
+
+
+AÑOS_EN_LETRAS = {'veintidos': 2022, 'veintitres': 2023, 'veinticuatro': 2024, 'veinticinco': 2025, 'veintiseis': 2026}
+
+
+def fecha_frase_acta(frase, anio=None):
+    """«Siendo las 12:15 horas del día 22 de febrero del Año Dos Mil Veintitres…» → '2023-02-22'."""
+    plano = normalizar(frase or '')
+    if not plano or 'ninguna' in plano:
+        return None
+    for palabra, numero in AÑOS_EN_LETRAS.items():
+        plano = re.sub(rf'\b(?:del?\s+)?(?:ano\s+)?dos\s+mil\s+{palabra}\b', f'del {numero}', plano)
+    if re.search(r'\bde\s+fecha\b|resolucion|\bley\b|oficio', plano):
+        return None
+    m = re.search(rf'\b(\d{{1,2}})\s+de\s+({"|".join([*MESES, "setiembre"])})\s+(?:de|del)\s+((?:19|20)\d\d)\b', plano)
+    if not m:
+        return None
+    try:
+        fecha = fecha_documental(m[0])
+    except ValueError:
+        return None
+    if not anio_minimo_archivo() <= int(fecha[:4]) <= date.today().year or (anio and abs(int(anio) - int(fecha[:4])) > 1):
+        return None
+    return fecha
+
+
+def fecha_acta_con_ia(obtener_pdf, anio, transcribir):
+    """Fecha de un acta o constancia escrita a mano o tapada por firmas: el modelo visual local lee la
+    cabecera de la primera página y el cierre de la última. Devuelve (fecha, frase, página) o (None, '', None)."""
+    import base64
+    import pypdfium2
+    try:
+        with PDFIUM_LOCK:
+            documento = pypdfium2.PdfDocument(obtener_pdf())
+            total = len(documento)
+            recortes = [(0, documento[0].render(scale=200 / 72).to_pil().convert('RGB'), (0, 0, 1, .45))]
+            if total > 1:
+                recortes.append((total - 1, documento[total - 1].render(scale=200 / 72).to_pil().convert('RGB'), (0, .4, 1, 1)))
+            else:
+                recortes.append((0, recortes[0][1], (0, .4, 1, 1)))
+    except (RuntimeError, OSError, pypdfium2.PdfiumError):
+        return None, '', None
+    for indice, pil, (x0, y0, x1, y1) in recortes:
+        recorte = pil.crop((int(pil.width * x0), int(pil.height * y0), int(pil.width * x1), int(pil.height * y1)))
+        recorte.thumbnail((1400, 1400))
+        salida = io.BytesIO()
+        recorte.save(salida, format='PNG')
+        try:
+            frase = transcribir(base64.b64encode(salida.getvalue()).decode())
+        except Exception:  # IA apagada, ocupada o sin respuesta válida
+            continue
+        if fecha := fecha_frase_acta(frase, anio):
+            return fecha, frase, indice + 1
+    return None, '', None
+
+
+def desempatar_numero(ficha, evidencia, original, obtener_pdf, transcribir, paginas=None, origen=None):
+    """El OCR y el nombre del PDF dan números distintos (0055 / 0065, 001 / 0011): el modelo visual local
+    vuelve a leer la línea del código y decide solo si coincide con uno de los dos. Devuelve True si resolvió,
+    False si la IA leyó pero no coincide con ninguno y None si no se pudo consultar (IA apagada u ocupada)."""
+    import base64
+    import pypdfium2
+    esperado = (sugerir([Path(original).stem])[0] or {}).get('numero')
+    leido = ficha.get('numero')
+    canon = lambda valor: re.sub(r'\D', '', str(valor or '')).lstrip('0')
+    if not esperado and transcribir and paginas is not None and (leido or re.search(
+            r'(?im)^\W{0,3}(?:PARA|ASUNTO|REF(?:ERENCIA)?)\b', normalizar_etiquetas(paginas[0] if paginas else ''))):
+        # «Scan20261001095943.pdf»: sin código en el nombre no hay con qué contrastar el OCR (que confunde 6/8 y 9/8
+        # en estas tipografías, o pierde la línea del código en páginas inclinadas): lo lee la IA local.
+        return verificar_codigo_sin_nombre(ficha, evidencia, original, origen or original, paginas, obtener_pdf, transcribir)
+    if not (esperado and leido and transcribir) or canon(esperado) == canon(leido):
+        return False
+    try:
+        with PDFIUM_LOCK:
+            pil = pypdfium2.PdfDocument(obtener_pdf())[0].render(scale=200 / 72).to_pil().convert('RGB')
+    except (RuntimeError, OSError, pypdfium2.PdfiumError):
+        return None
+    recorte = pil.crop((0, 0, pil.width, int(pil.height * .3)))
+    recorte.thumbnail((1400, 1400))
+    salida = io.BytesIO()
+    recorte.save(salida, format='PNG')
+    try:
+        linea = transcribir(base64.b64encode(salida.getvalue()).decode())
+    except Exception:  # IA apagada, ocupada o sin respuesta válida: se reintentará en otra apertura
+        return None
+    codigo = leer_encabezado(linea or '')
+    if not codigo or (ficha.get('tipo') and normalizar(codigo[0]) != normalizar(ficha['tipo'])):
+        return False
+    if canon(codigo[1]) == canon(esperado):
+        ficha['numero'] = esperado
+        evidencia['numero'] = {'pagina': 1, 'linea': linea[:300], 'validacion': 'confirmado_ia', 'corregido_por_nombre': True,
+                               'origen': f'El OCR leyó «{leido}»; la relectura con IA local coincide con el nombre del PDF'}
+        return True
+    if canon(codigo[1]) == canon(leido):
+        evidencia['numero'] = {'pagina': 1, 'linea': linea[:300], 'validacion': 'confirmado_ia', 'requiere_revision': True,
+                               'origen': f'El nombre del PDF dice «{esperado}», pero el documento dice «{leido}» (confirmado con IA local)'}
+        return True
+    return False
+
+
+def _linea_codigo_con_ia(obtener_pdf, transcribir):
+    """Transcripción con el modelo visual local de la parte superior (30 %) de la página 1; None si no se pudo."""
+    import base64
+    import pypdfium2
+    try:
+        with PDFIUM_LOCK:
+            pil = pypdfium2.PdfDocument(obtener_pdf())[0].render(scale=200 / 72).to_pil().convert('RGB')
+    except (RuntimeError, OSError, pypdfium2.PdfiumError):
+        return None
+    recorte = pil.crop((0, 0, pil.width, int(pil.height * .3)))
+    recorte.thumbnail((1400, 1400))
+    salida = io.BytesIO()
+    recorte.save(salida, format='PNG')
+    try:
+        return transcribir(base64.b64encode(salida.getvalue()).decode()) or ''
+    except Exception:  # IA apagada, ocupada o sin respuesta válida
+        return None
+
+
+def verificar_codigo_sin_nombre(ficha, evidencia, original, origen, paginas, obtener_pdf, transcribir):
+    """PDF sin código en el nombre: la IA local lee la línea del código. Si el OCR no la encontró, la ficha se
+    vuelve a armar con esa línea; si leyó otro número, vale el de la IA (marcado para mirar). None si la IA no
+    respondió; False si no leyó un código; True si confirmó o corrigió."""
+    linea = _linea_codigo_con_ia(obtener_pdf, transcribir)
+    if linea is None:
+        return None
+    codigo = leer_encabezado(linea)
+    if not codigo or not codigo[1] or (codigo[2] and not anio_minimo_archivo() <= codigo[2] <= date.today().year):
+        return False
+    tipo_ia, numero_ia, anio_ia, siglas_ia = codigo
+    canon = lambda valor: re.sub(r'\D', '', str(valor or '')).lstrip('0')
+    leido = ficha.get('numero')
+    if not leido or not ficha.get('siglas') or (evidencia.get('tipo') or {}).get('requiere_revision'):
+        # El OCR perdió el código: se relee la página con la línea transcrita por la IA delante.
+        nuevas = [linea + '\n' + (paginas[0] if paginas else ''), *list(paginas)[1:]]
+        nueva_ficha, nueva_evidencia = sugerir(nuevas)
+        completar_desde_archivo(nueva_ficha, nueva_evidencia, original, origen, nuevas, permitir_contexto=True)
+        if canon(nueva_ficha.get('numero')) != canon(numero_ia):
+            return False
+        ficha.clear(); ficha.update(nueva_ficha)
+        evidencia.clear(); evidencia.update(nueva_evidencia)
+        evidencia['numero'] = {'pagina': 1, 'linea': linea[:300], 'validacion': 'leido_ia', 'requiere_revision': True,
+                               'origen': 'El OCR no leyó la línea del código; la transcribió la IA local'}
+        return True
+    if canon(leido) == canon(numero_ia) and (not anio_ia or ficha.get('anio') == anio_ia):
+        evidencia['numero'] = {**(evidencia.get('numero') or {}), 'validacion': 'confirmado_ia',
+                               'origen': 'Lectura del OCR confirmada por la IA local'}
+        evidencia['numero'].pop('requiere_revision', None)
+        return True
+    # La IA también se equivoca a veces (1685 → «1635»): desempata una tercera lectura OCR a 300 ppp de la cabecera.
+    tercera = _numero_ocr_alta_resolucion(obtener_pdf)
+    if tercera and canon(tercera) == canon(leido) and canon(tercera) != canon(numero_ia):
+        evidencia['numero'] = {**(evidencia.get('numero') or {}), 'validacion': 'confirmado_ocr', 'requiere_revision': True,
+                               'origen': f'El OCR leyó «{leido}» dos veces; la IA local leyó «{numero_ia}». Verifica el PDF.'}
+        return True
+    confirmado = bool(tercera) and canon(tercera) == canon(numero_ia)
+    ficha['numero'] = numero_ia
+    if anio_ia and ficha.get('anio') != anio_ia:
+        ficha['anio'] = anio_ia
+        evidencia['anio'] = {'pagina': 1, 'linea': linea[:300], 'origen': 'Año del código leído por la IA local'}
+    if siglas_ia and not ficha.get('siglas'):
+        ficha['siglas'] = siglas_ia
+    evidencia['numero'] = {'pagina': 1, 'linea': linea[:300], 'validacion': 'leido_ia',
+                           'origen': f'El OCR leyó «{leido}»; la IA local leyó «{numero_ia}»'
+                                     + (' y una segunda lectura OCR lo confirma' if confirmado else ' (sin confirmar: verifica el PDF)')}
+    if not confirmado:
+        evidencia['numero']['requiere_revision'] = True
+    return True
+
+
+def _numero_ocr_alta_resolucion(obtener_pdf):
+    """Número del código leído con Tesseract en la parte superior (30 %) de la página 1 a 300 ppp; None si no se pudo."""
+    import pypdfium2
+    tesseract = tesseract_ejecutable()
+    if not tesseract:
+        return None
+    try:
+        with PDFIUM_LOCK:
+            pil = pypdfium2.PdfDocument(obtener_pdf())[0].render(scale=300 / 72).to_pil().convert('L')
+        texto = _ocr_zona(tesseract, pil.crop((0, 0, pil.width, int(pil.height * .3))), ['--psm', '6'], 30)
+    except (RuntimeError, OSError, subprocess.SubprocessError, pypdfium2.PdfiumError):
+        return None
+    for linea in texto.splitlines():
+        codigo = leer_encabezado(linea.strip())
+        if codigo and codigo[1]:
+            return codigo[1]
+    return None
+
+
+def leer_solicitud_con_ia(obtener_pdf, anio, leer):
+    """Lee con el modelo visual local la parte superior (75 %) de la primera página de una solicitud."""
+    import base64
+    import pypdfium2
+    try:
+        with PDFIUM_LOCK:
+            pagina = pypdfium2.PdfDocument(obtener_pdf())[0]
+            pil = pagina.render(scale=200 / 72).to_pil().convert('RGB')
+    except (RuntimeError, OSError, pypdfium2.PdfiumError):
+        return {}, {}
+    pil = pil.crop((0, 0, pil.width, int(pil.height * 0.75)))
+    pil.thumbnail((1400, 1400))
+    salida = io.BytesIO()
+    pil.save(salida, format='PNG')
+    try:
+        leido = leer(base64.b64encode(salida.getvalue()).decode())
+    except Exception:  # IA apagada, ocupada o sin respuesta válida: no se completa
+        return {}, {}
+    return validar_formulario(leido or {}, anio)
+
+
+def buscar_faltantes(ficha, paginas, obtener_pdf, buscar_destinatario=True, con_ocr=True, transcribir=None, leer_formulario=None, fecha_acta=None):
     """Busca en el PDF la fecha y el destinatario que la ficha tiene vacíos, de lo más barato a lo más
     caro: texto guardado → cabecera solo con tinta negra (sin sellos de color) → lectura OCR completa.
     Devuelve (valores, evidencia) solo con lo encontrado; nunca toca un campo que ya tiene valor.
@@ -2020,6 +3107,36 @@ def buscar_faltantes(ficha, paginas, obtener_pdf, buscar_destinatario=True, con_
     def aceptable(fecha):
         return bool(fecha) and anio and int(str(fecha)[:4]) in (anio, anio - 1)
 
+    if leer_formulario and con_ocr and es_solicitud_de_administrado(ficha, paginas) \
+            and any(not ficha.get(c) for c in ('fecha', 'remitente', 'numero')):
+        # Solicitud llenada a mano: el OCR no lee la letra manuscrita; la lee el modelo visual local.
+        leidos, pruebas = leer_solicitud_con_ia(obtener_pdf, anio, leer_formulario)
+        if (dni := re.search(r'DNI (\d{8})$', str(leidos.get('remitente') or ''))):
+            # DNI mecanografiado: vale el leído por el OCR si difiere en una cifra (la IA a veces cambia un dígito).
+            for impreso in re.findall(r'(?<!\d)\d{8}(?!\d)', '\n'.join(list(paginas or [])[:1])):
+                if sum(a != b for a, b in zip(impreso, dni[1])) == 1:
+                    leidos['remitente'] = leidos['remitente'][:dni.start(1)] + impreso
+                    break
+        for campo, valor in leidos.items():
+            if not ficha.get(campo) or (campo == 'asunto' and ficha.get(campo) and len(valor) > len(str(ficha[campo])) + 10):
+                valores[campo], evidencia[campo] = valor, pruebas[campo]
+        if valores.get('fecha') and not ficha.get('anio'):
+            valores['anio'] = int(valores['fecha'][:4])
+            evidencia['anio'] = {**evidencia['fecha'], 'origen': 'Año de la fecha de la solicitud'}
+        if 'siglas' in pruebas and not ficha.get('siglas'):
+            evidencia['siglas'] = pruebas['siglas']
+    if fecha_acta and con_ocr and not ficha.get('fecha') and 'fecha' not in valores \
+            and normalizar(str(ficha.get('tipo') or '')) in ('acta', 'constancia'):
+        # Acta o constancia: la fecha va escrita a mano o en el cierre, tapada por las firmas.
+        fecha, frase, pagina = fecha_acta_con_ia(obtener_pdf, anio, fecha_acta)
+        if fecha:
+            valores['fecha'] = fecha
+            evidencia['fecha'] = {'pagina': pagina, 'linea': frase[:300], 'requiere_revision': True,
+                                  'origen': 'Frase de lugar y fecha leída por la IA local (escrita a mano o tapada por firmas); verificar en el PDF'}
+            if not ficha.get('anio'):
+                valores['anio'] = int(fecha[:4])
+                evidencia['anio'] = {**evidencia['fecha'], 'origen': 'Año de la fecha del documento'}
+
     def tinta():
         if 'tinta' not in cache:
             cache['tinta'] = ''
@@ -2032,11 +3149,12 @@ def buscar_faltantes(ficha, paginas, obtener_pdf, buscar_destinatario=True, con_
                     pass
         return cache['tinta']
 
-    if not ficha.get('fecha'):
+    if not ficha.get('fecha') and 'fecha' not in valores:
         for numero, texto in enumerate(list(paginas or [])[:2], 1):
             hallada, prueba = {'anio': anio}, {}
             fecha_cabecera(texto, hallada, prueba)
-            if aceptable(hallada.get('fecha')):
+            # «…desde el 03 de enero del 2023 hasta…»: fecha citada en el texto, no la del documento.
+            if aceptable(hallada.get('fecha')) and not re.search(r'\b(?:desde|hasta)\s+el\b', prueba.get('fecha', {}).get('linea') or '', re.I):
                 valores['fecha'], evidencia['fecha'] = hallada['fecha'], {**prueba['fecha'], 'pagina': numero}
                 break
         if 'fecha' not in valores and con_ocr:
