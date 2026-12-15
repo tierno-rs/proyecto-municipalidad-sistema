@@ -8,8 +8,6 @@ __pycache__/
 .env.local
 .env.antes-*
 backend/data/
-.firebase/
-firebase-debug.log
 tmp/
 
 frontend/playwright-report/
