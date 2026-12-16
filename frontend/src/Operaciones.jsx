@@ -23,7 +23,7 @@ export function Papelera({api,alRestaurar}) {
   </section>;
 }
 
-function UbicacionEnBloque({api,tipos=[]}) {
+function UbicacionEnBloque({api,tipos=[],anios=[]}) {
   const inicial={anio:'',tipo:'',movimiento:'',numero_desde:'',numero_hasta:'',ubicacion:'',solo_vacias:true};
   const [f,setF]=useState(inicial),[vista,setVista]=useState(null),[error,setError]=useState(''),[aviso,setAviso]=useState(''),[busy,setBusy]=useState(false);
   const cuerpo=aplicar=>{const d={ubicacion:f.ubicacion,solo_vacias:f.solo_vacias,aplicar};for(const k of ['anio','numero_desde','numero_hasta'])if(f[k]!=='')d[k]=Number(f[k]);for(const k of ['tipo','movimiento'])if(f[k])d[k]=f[k];return d;};
@@ -32,7 +32,7 @@ function UbicacionEnBloque({api,tipos=[]}) {
   return <section className="panel ubicacion-bloque"><h2>Ubicación física en bloque</h2><p className="suave">Asigna estante, caja o archivador a un grupo de documentos aprobados, por ejemplo «Cartas 001 a 120 de 2024 → Estante 2, Caja 5». Primero verás cuántos documentos cambian.</p>
     {error&&<p className="error" role="alert">{error}</p>}{aviso&&<p role="status" className="destino">{aviso}</p>}
     <form onSubmit={e=>{e.preventDefault();enviar(false);}}><div className="campos filtros-reporte">
-      <label>Año<input type="number" min="1900" max="9999" value={f.anio} onChange={e=>cambiar('anio',e.target.value)} placeholder="Todos"/></label>
+      <label>Año<select aria-label="Año de los documentos" value={f.anio} onChange={e=>cambiar('anio',e.target.value)}><option value="">Todos los años</option>{anios.map(a=><option key={a} value={a}>{a}</option>)}</select></label>
       <label>Tipo documental<select aria-label="Tipo para ubicación" value={f.tipo} onChange={e=>cambiar('tipo',e.target.value)}><option value="">Todos</option>{tipos.map(t=><option key={t}>{t}</option>)}</select></label>
       <label>Movimiento<select aria-label="Movimiento para ubicación" value={f.movimiento} onChange={e=>cambiar('movimiento',e.target.value)}><option value="">Todos</option><option>Emitido</option><option>Recibido</option></select></label>
       <label>Desde el N°<input type="number" min="0" value={f.numero_desde} onChange={e=>cambiar('numero_desde',e.target.value)} placeholder="Primero"/></label>
@@ -45,13 +45,23 @@ function UbicacionEnBloque({api,tipos=[]}) {
   </section>;
 }
 
-export default function Expedientes({api,user,abrir,tipos=[]}) {
+export default function Expedientes({api,user,abrir,tipos=[],anios=[]}) {
   const [datos,setDatos]=useState({items:[],total:0}),[alertas,setAlertas]=useState({items:[],total:0});
   const [q,setQ]=useState(''),[consulta,setConsulta]=useState(''),[pagina,setPagina]=useState(1);
   const [seleccion,setSeleccion]=useState(null),[documentos,setDocumentos]=useState([]),[coincidencias,setCoincidencias]=useState([]);
   const [responsables,setResponsables]=useState([]),[form,setForm]=useState(null),[error,setError]=useState(''),[busy,setBusy]=useState(false),[aviso,setAviso]=useState(''),[anio,setAnio]=useState('');
   const [historial,setHistorial]=useState([]);
   const [reporte,setReporte]=useState({clase:'documentos',tipo:'',movimiento:'',desde:'',hasta:'',estado:'',responsable_id:''});
+  const hoy=new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,10);
+  // Años que se pueden elegir: los del archivo para documentos; para expedientes, desde el primero hasta hoy.
+  const aniosReporte=[...new Set(anios.map(Number).filter(a=>a>=2000&&a<=Number(hoy.slice(0,4))))].sort((a,b)=>b-a);
+  const errorReporte=(()=>{const {desde,hasta}=reporte;
+    if(anio&&!aniosReporte.includes(Number(anio)))return 'Elige un año de la lista.';
+    for(const [v,n] of [[desde,'inicial'],[hasta,'final']]){if(v&&(!/^\d{4}-\d{2}-\d{2}$/.test(v)||v<'2000-01-01'||v>hoy))return `La fecha ${n} no es válida: debe estar entre el año 2000 y hoy.`;}
+    if(desde&&hasta&&desde>hasta)return 'La fecha «desde» no puede ser posterior a la fecha «hasta».';
+    if(anio&&desde&&desde.slice(0,4)!==String(anio))return `La fecha «desde» debe ser del año ${anio}, o quita el año.`;
+    if(anio&&hasta&&hasta.slice(0,4)!==String(anio))return `La fecha «hasta» debe ser del año ${anio}, o quita el año.`;
+    return '';})();
   const escribe=user.rol!=='consulta', asigna=['admin','revisor'].includes(user.rol);
   const puedeEditar=d=>asigna||d.creado_por===user.uid||d.responsable_id===user.uid;
   async function cargar(){setError('');try{const [d,a,r]=await Promise.all([api(`/operaciones/expedientes?pagina=${pagina}&q=${encodeURIComponent(consulta)}`),api('/operaciones/alertas'),api('/operaciones/responsables')]);setDatos(d);setAlertas(a);setResponsables(r);}catch(e){setError(e.message);}}
@@ -72,13 +82,13 @@ export default function Expedientes({api,user,abrir,tipos=[]}) {
     {seleccion&&<section className="panel"><div className="fila"><div><h2>{seleccion.codigo} · {seleccion.titulo}</h2><p>{seleccion.descripcion}</p></div><button onClick={()=>setSeleccion(null)}>Cerrar expediente</button></div>{seleccion.cerrado&&<p className="destino"><strong>Trámite concluido</strong> · {new Date(seleccion.cerrado+'Z').toLocaleString('es-PE',{timeZone:'America/Lima'})}<br/>{seleccion.motivo_cierre}</p>}<details className="historial-expediente"><summary>Historial del trámite · {historial.length} acciones recientes</summary>{historial.map(h=><article key={h.id}><strong>{h.accion.replaceAll('_',' ')}</strong><small>{h.usuario||'Sistema'} · {new Date(h.creado).toLocaleString('es-PE',{timeZone:'America/Lima'})}</small>{h.detalle?.nuevo?.motivo_cierre&&<p>{h.detalle.nuevo.motivo_cierre}</p>}{h.detalle?.motivo_cierre&&<p>{h.detalle.motivo_cierre}</p>}</article>)}</details><h3>Documentos del trámite</h3>{!documentos.length&&<p className="suave">Aún no tiene documentos vinculados.</p>}{documentos.map(d=><div className="fila papelera-fila" key={d.id}><span>{d.nombre}</span><div className="acciones"><button onClick={()=>abrir(d.id)}>Ver PDF</button>{escribe&&puedeEditar(seleccion)&&<button disabled={busy} onClick={()=>ejecutar(async()=>{const r=await api(`/operaciones/expedientes/${seleccion.id}/documentos/${d.id}`,{method:'DELETE'});await detalle(seleccion);return r;})}>Retirar del expediente</button>}</div></div>)}
       {escribe&&puedeEditar(seleccion)&&<><form className="fila" onSubmit={async e=>{e.preventDefault();try{const q=new FormData(e.currentTarget).get('q');const r=await api('/documentos?pagina=1&limite=20&q='+encodeURIComponent(q));setCoincidencias(r.items);}catch(e){setError(e.message);}}}><label className="buscar-expediente">Agregar documento aprobado<input name="q" type="search" placeholder="Número o asunto" required /></label><button>Buscar en archivo</button></form>{coincidencias.filter(d=>!documentos.some(v=>v.id===d.id)).map(d=><div className="fila papelera-fila" key={d.id}><span>{d.nombre||d.original}</span><button disabled={busy} onClick={()=>ejecutar(async()=>{const r=await api(`/operaciones/expedientes/${seleccion.id}/documentos/${d.id}`,{method:'POST'});setDocumentos(await api(`/operaciones/expedientes/${seleccion.id}/documentos`));return r;})}>Agregar al expediente</button></div>)}</>}
     </section>}
-    {asigna&&<UbicacionEnBloque api={api} tipos={tipos}/>}
+    {asigna&&<UbicacionEnBloque api={api} tipos={tipos} anios={aniosReporte}/>}
     {asigna&&<section className="panel"><h2>Reportes y exportaciones</h2><p className="suave">Los documentos se filtran por la fecha del documento; los expedientes, por su fecha de creación.</p><div className="campos filtros-reporte">
       <label>Contenido<select aria-label="Contenido del reporte" value={reporte.clase} onChange={e=>setReporte({...reporte,clase:e.target.value})}><option value="documentos">Documentos aprobados</option><option value="expedientes">Expedientes</option></select></label>
-      <label>Año (opcional)<input type="number" min="1900" max="9999" value={anio} onChange={e=>setAnio(e.target.value)} placeholder="Todos"/></label>
-      <label title={reporte.clase==='documentos'?'Se filtra por la fecha del documento':'Se filtra por la fecha de creación del expediente'}>{reporte.clase==='documentos'?'Fecha del documento desde':'Desde'}<input type="date" value={reporte.desde} onChange={e=>setReporte({...reporte,desde:e.target.value})}/></label><label>Hasta<input type="date" min={reporte.desde||undefined} value={reporte.hasta} onChange={e=>setReporte({...reporte,hasta:e.target.value})}/></label>
+      <label>Año<select aria-label="Año del reporte" value={anio} onChange={e=>setAnio(e.target.value)}><option value="">Todos los años</option>{aniosReporte.map(a=><option key={a} value={a}>{a}</option>)}</select></label>
+      <label title={reporte.clase==='documentos'?'Se filtra por la fecha del documento':'Se filtra por la fecha de creación del expediente'}>{reporte.clase==='documentos'?'Fecha del documento desde':'Desde'}<input type="date" min={anio?`${anio}-01-01`:'2000-01-01'} max={anio&&`${anio}-12-31`<hoy?`${anio}-12-31`:hoy} value={reporte.desde} onChange={e=>setReporte({...reporte,desde:e.target.value})}/></label><label>Hasta<input type="date" min={reporte.desde||(anio?`${anio}-01-01`:'2000-01-01')} max={anio&&`${anio}-12-31`<hoy?`${anio}-12-31`:hoy} value={reporte.hasta} onChange={e=>setReporte({...reporte,hasta:e.target.value})}/></label>
       {reporte.clase==='documentos'?<><label>Tipo documental<select aria-label="Tipo del reporte" value={reporte.tipo} onChange={e=>setReporte({...reporte,tipo:e.target.value})}><option value="">Todos</option>{tipos.map(t=><option key={t}>{t}</option>)}</select></label><label>Movimiento<select aria-label="Movimiento del reporte" value={reporte.movimiento} onChange={e=>setReporte({...reporte,movimiento:e.target.value})}><option value="">Todos</option><option>Emitido</option><option>Recibido</option></select></label></>:<><label>Estado<select aria-label="Estado del reporte" value={reporte.estado} onChange={e=>setReporte({...reporte,estado:e.target.value})}><option value="">Todos</option>{Object.entries(estados).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></label><label>Responsable<select aria-label="Responsable del reporte" value={reporte.responsable_id} onChange={e=>setReporte({...reporte,responsable_id:e.target.value})}><option value="">Todos</option>{responsables.map(r=><option key={r.id} value={r.id}>{r.nombre}</option>)}</select></label></>}
-    </div><div className="acciones">{[['xlsx','Descargar Excel'],['csv','Descargar CSV'],['pdf','Descargar PDF']].map(([formato,texto])=>{const filtros={formato,clase:reporte.clase,anio,desde:reporte.desde,hasta:reporte.hasta,...(reporte.clase==='documentos'?{tipo:reporte.tipo,movimiento:reporte.movimiento}:{estado:reporte.estado,responsable_id:reporte.responsable_id})};const q=new URLSearchParams(Object.entries(filtros).filter(([,v])=>v));return <a key={formato} className="boton-reporte" href={'/api/operaciones/reporte?'+q} download>{texto}</a>;})}</div></section>}
+    </div>{errorReporte&&<p className="error" role="alert">{errorReporte}</p>}<div className="acciones">{[['xlsx','Descargar Excel'],['csv','Descargar CSV'],['pdf','Descargar PDF']].map(([formato,texto])=>{if(errorReporte)return <button key={formato} type="button" className="boton-reporte" disabled>{texto}</button>;const filtros={formato,clase:reporte.clase,anio,desde:reporte.desde,hasta:reporte.hasta,...(reporte.clase==='documentos'?{tipo:reporte.tipo,movimiento:reporte.movimiento}:{estado:reporte.estado,responsable_id:reporte.responsable_id})};const q=new URLSearchParams(Object.entries(filtros).filter(([,v])=>v));return <a key={formato} className="boton-reporte" href={'/api/operaciones/reporte?'+q} download>{texto}</a>;})}</div></section>}
 
   </div>;
 }

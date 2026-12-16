@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, Response, FileResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pypdf.errors import PdfReadError
 
-from lectura import TIPOS, TIPOS_RECONOCIDOS, anio_minimo_archivo, buscar_faltantes, completar_desde_archivo, desempatar_numero, leer_pdf, normalizar, sugerir, tesseract_ejecutable, texto_ilegible
+from lectura import TIPOS, TIPOS_RECONOCIDOS, TITULOS_CON_NUMERO_SUELTO, anio_minimo_archivo, buscar_faltantes, completar_desde_archivo, completar_numero_junto_al_titulo, desempatar_numero, leer_pdf, normalizar, sugerir, tesseract_ejecutable, texto_ilegible
 from repositorio_mysql import MySQL, PDFNoEncontrado
 from mysql_db import conexion, mensaje_mysql
 from usuarios import identidad, ip_cliente, router as usuarios_router
@@ -342,6 +342,7 @@ def cargar(
         raise HTTPException(422, "El PDF está dañado, protegido o usa un formato que no se puede leer.") from error
     origen = ruta[:1000] or original
     completar_desde_archivo(sugerencia, evidencia, original, origen, paginas)
+    completar_numero_junto_al_titulo(sugerencia, evidencia, lambda: contenido)
     leido = sugerencia.get('numero')
     revisado_ia = ia.habilitada() and desempatar_numero(
         sugerencia, evidencia, original, lambda: contenido, ia.transcribir_codigo, paginas=paginas, origen=origen) is not None
@@ -407,8 +408,10 @@ def listar(
     estado: Literal["aprobado", "pendiente"] = "aprobado", anio: int | None = None,
     tipo: str = "", movimiento: str = "",
     pagina: int | None = Query(None, ge=1), limite: int = Query(30, ge=1, le=100),
-    incompletas: bool = False,
+    incompletas: bool = False, desde: date | None = None, hasta: date | None = None,
 ):
+    if desde and hasta and desde > hasta:
+        raise HTTPException(422, "La fecha inicial no puede ser posterior a la final.")
     if incompletas and estado == 'aprobado':
         # Fichas aprobadas sin fecha o sin destinatario (si su tipo lo lleva), para completarlas a mano.
         tipo = tipo_canonico(tipo) or tipo
@@ -420,7 +423,7 @@ def listar(
         return {'items': items[inicio:inicio + limite], 'total': len(items), 'pagina': pagina or 1}
     if pagina is not None and not q.strip() and not numero.strip():
         propietario = usuario['uid'] if estado == 'pendiente' and 'aprobar' not in PERMISOS[usuario['rol']] else None
-        filas,total=repo.paginar(estado,pagina,limite,anio,tipo,movimiento,propietario)
+        filas,total=repo.paginar(estado,pagina,limite,anio,tipo,movimiento,propietario,desde,hasta)
         return {'items':[ficha_publica(doc) for doc in filas],'total':total,'pagina':pagina}
     consulta = set(palabras_busqueda(q))
     patron = rf"(?:(?P<tipo>{TIPO_BUSQUEDA})(?:\s+de\s+con[cs]ejo)?\s+)?(?:n(?:ro|umero|[.°ºoª])*\s*)?{CODIGO_BUSQUEDA}"
@@ -444,13 +447,16 @@ def listar(
     numeros_sql = sorted({c['numero'].lstrip('0').upper() or '0' for c in codigos}) if estado == 'aprobado' else []
     if len(numeros_sql) > 1:
         return {'items': [], 'total': 0, 'pagina': pagina} if pagina is not None else []
-    for doc in repo.listar(estado, incluir_texto, anio, tipo, movimiento, texto_sql, numeros_sql):
+    for doc in repo.listar(estado, incluir_texto, anio, tipo, movimiento, texto_sql, numeros_sql, desde, hasta):
         if estado == "pendiente" and "aprobar" not in PERMISOS[usuario["rol"]] and doc["creado_por"] != usuario["uid"]:
             continue
         sin_indice = doc.pop('_sin_indice', False)
         publico = ficha_publica(doc)
         ficha = publico["ficha"]
         if (anio and ficha.get("anio") != anio) or (tipo and ficha.get("tipo") != tipo) or (movimiento and ficha.get("movimiento") != movimiento):
+            continue
+        fecha_ficha = str(ficha.get("fecha") or "")[:10]
+        if (desde and not fecha_ficha >= desde.isoformat()) or (hasta and not (fecha_ficha and fecha_ficha <= hasta.isoformat())):
             continue
         texto = "\n".join(doc.get("paginas", []))
         nombre = " ".join([doc.get("nombre", ""), doc["original"]])
@@ -543,6 +549,9 @@ def preparar_pendiente(doc, releer=False):
         lectura = [previa['linea'] + '\n' + (paginas[0] if paginas else ''), *paginas[1:]]
     ficha, evidencia = sugerir(lectura)
     completar_desde_archivo(ficha, evidencia, doc["original"], doc["origen"], lectura, permitir_contexto=True)
+    if not doc['ficha'].get('numero') and not doc.get('numero_esquina_revisado') \
+            and completar_numero_junto_al_titulo(ficha, evidencia, lambda: repo.pdf(doc['id'])):
+        doc['numero_esquina_revisado'] = True  # una sola lectura de la esquina por documento (~5 s)
     if previa.get('validacion') in ('confirmado_ia', 'leido_ia') and doc['ficha'].get('numero'):
         # La IA ya leyó este número: se reutiliza en vez de volver a consultarla en cada apertura (~12-25 s).
         ficha['numero'], evidencia['numero'] = doc['ficha']['numero'], previa
@@ -559,6 +568,8 @@ def preparar_pendiente(doc, releer=False):
     if nuevas_pruebas and nuevas_pruebas.get('numero',{}).get('validacion') and not evidencia.get('numero',{}).get('corregido_por_nombre'):
         evidencia['numero'].update({k:v for k,v in nuevas_pruebas['numero'].items() if k in ('validacion','lecturas','origen','requiere_revision')})
     doc.update(ficha={**doc["ficha"], **ficha}, evidencia={**doc["evidencia"], **evidencia}, paginas=paginas, avisos=avisos)
+    if evidencia.get('tipo', {}).get('origen') == 'Título del documento' and doc['ficha'].get('tipo') in TITULOS_CON_NUMERO_SUELTO:
+        doc['evidencia'].pop('titulo_documento', None)  # el nombre sale del tipo y el número («… N° 041-2025»)
 
 
 def guardar_clasificacion(doc, duplicado=False, actor=None):

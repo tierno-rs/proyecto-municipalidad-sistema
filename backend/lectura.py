@@ -173,9 +173,21 @@ def mes_ocr(palabra):
     candidatos = [(distancia(palabra, mes), numero) for mes, numero in NUMERO_MES.items() if len(mes) >= 4]
     error, numero = min(candidatos)
     permitido = 1 if len(palabra) <= 6 else 2
-    if error <= permitido and sum(1 for e, _ in candidatos if e == error) == 1:
+    empatados = [(mes, n) for mes, n in NUMERO_MES.items() if len(mes) >= 4 and distancia(palabra, mes) == error]
+    if error <= permitido and len({n for _, n in empatados}) == 1:
         return numero
+    # Empate («mazo»: a un error de «marzo» y de «mayo»): el sello suele borrar letras, no cambiarlas.
+    # Gana el único mes que contiene todas las letras leídas en orden; si son varios, no se adivina.
+    if error == 1:
+        enteros = {n for mes, n in empatados if es_subsecuencia(palabra, mes)}
+        if len(enteros) == 1:
+            return enteros.pop()
     return None
+
+
+def es_subsecuencia(corta, larga):
+    letras = iter(larga)
+    return all(letra in letras for letra in corta)
 
 
 MESES_OCR = r'(?:de\s*\w{0,2})?(?:ene|feb|mar|abr|may|jun|jul|ago|set|sep|oct|nov|dic|[a-z]?jul|[a-z]?jun)'
@@ -529,11 +541,27 @@ def destinatarios_del_bloque(lineas):
     return [(nombre, cargo) for nombre, cargo in personas if cargo]
 
 
+def etiqueta_a(linea):
+    """«A : CPC. …» o «A. ING. …»: la etiqueta de una sola letra se confunde con manchas del sello
+    («a. 4»), así que solo vale en mayúscula con «:» o «-», o con «.» seguido del título de una persona."""
+    m = re.match(r'^[AÁ]\s*[:\-]\s*(.*)$', linea) or re.match(r'^[AÁ]\s*\.\s*(.*)$', linea)
+    if m and (linea.lstrip('AÁ ').startswith((':', '-')) or TITULO_PERSONA.match(m[1])):
+        return m
+    return None
+
+
+def persona_plausible(texto):
+    """Dos palabras de tres o más letras, o una larga («ALCALDE»): «CPC. EVELIA MORA SIERRA» sí; «EME (NA», «4» no."""
+    palabras = re.findall(r'[A-Za-zÁÉÍÓÚÑáéíóúñ]{3,}', texto or '')
+    return len(palabras) >= 2 or any(len(p) >= 5 for p in palabras)
+
+
 def extraer_intervinientes(texto, ficha, evidencia):
     lineas = [linea.strip() for linea in texto.splitlines() if linea.strip()]
     for i, linea in enumerate(lineas):
         if not ficha.get('destinatario') or re.match(r'^(?:[AÁ]|PARA|DESTINATARIO)\s*:', linea, re.I):
-            etiqueta = re.match(r'^(?:SE[ÑN]OR(?:\(A\)|A|ES)?|DESTINATARIO|PARA|[AÁ])\s*[:.\-]\s*(.*)$', linea, re.I)
+            etiqueta = re.match(r'^(?:SE[ÑN]OR(?:\(A\)|A|ES)?|DESTINATARIO|PARA)\s*[:.\-]\s*(.*)$', linea, re.I) \
+                or etiqueta_a(linea)
             if etiqueta:
                 # Carta múltiple: varias personas (nombre y cargo) hasta el ASUNTO.
                 varias = destinatarios_del_bloque([etiqueta[1], *lineas[i + 1:]])
@@ -557,7 +585,8 @@ def extraer_intervinientes(texto, ficha, evidencia):
                         valores.append(limpio)
                     if len(valores) >= 2:
                         break
-                if valores:
+                # Una mancha del sello no es una persona: «a. 4 / EME (NA» se descarta y se sigue buscando.
+                if valores and persona_plausible(' '.join(valores)):
                     ficha['destinatario'] = ' · '.join(valores)[:500]
                     evidencia['destinatario'] = {'pagina': 1, 'linea': '\n'.join([linea, *valores])[:500]}
         if not ficha.get('remitente') and re.match(r'^ATENTAMENTE\b', linea, re.I):
@@ -1019,6 +1048,51 @@ def _fecha_texto(dia, mes, anio):
         return None
 
 
+# Documentos que se titulan solo con su tipo y llevan el número aparte («N*061»).
+TITULOS_CON_NUMERO_SUELTO = ('Certificado domiciliario',)
+# «N*061», «N° 061», «Nº 61»: el número suelto que llevan algunos documentos sin código (certificados).
+NUMERO_SUELTO = re.compile(r"""^\W*N(?:RO\.?|[°º*o.?ª“”„"'`%\s])*\s*[:.]?\s*([0-9OoIlSsZz]{1,5})\W*$""")
+
+
+def titulo_con_numero_suelto(ficha, evidencia, paginas, original=''):
+    """«N*061» / «CERTIFICADO DOMICILIARIO» al inicio de la página 1, sin código «N° 061-2025-…»
+    ni nombre de PDF útil («Scan2026….pdf»): el tipo sale del título, que ocupa toda la línea,
+    y el número de una línea que solo dice «N° 061» pegada a ese título (no del cuerpo)."""
+    if ficha.get('tipo') or not paginas:
+        return
+    lineas = [l.strip() for l in (paginas[0] or '').splitlines() if l.strip()][:12]
+    for i, linea in enumerate(lineas):
+        limpia = re.sub(r'[^\wÁÉÍÓÚÑáéíóúñ ]', ' ', linea)
+        if not (tipo := tipo_de_texto(limpia) or next((t for t in TITULOS_CON_NUMERO_SUELTO if normalizar(t) == ' '.join(normalizar(limpia).split())), None)):
+            continue
+        ficha['tipo'] = tipo
+        evidencia['tipo'] = {'pagina': 1, 'linea': linea[:300], 'origen': 'Título del documento'}
+        evidencia.pop('titulo_documento', None)  # el nombre sale del tipo y el número, no de la primera frase
+        nombre_pdf = re.search(r'\bN(?:[ªº°.]|\W){0,3}\s*(\d{1,5})\s*$', Path(original or '').stem)
+        if not ficha.get('numero'):
+            for cercana in lineas[max(0, i - 3):i] + lineas[i + 1:i + 3]:
+                if (m := NUMERO_SUELTO.match(cercana)) and any(c.isdigit() for c in m[1]):
+                    ficha['numero'] = m[1].lower().translate(DIGITOS_OCR)
+                    evidencia['numero'] = {'pagina': 1, 'linea': cercana, 'origen': 'Número junto al título del documento'}
+                    break
+        if nombre_pdf and ficha.get('numero') and ficha['numero'].lstrip('0') != nombre_pdf[1].lstrip('0'):
+            # «N? 0083» (una marca leída como 3) y el PDF se llama «CERTIFICADO Nª 08»: vale el del nombre.
+            evidencia['numero'] = {'pagina': 1, 'linea': original, 'requiere_revision': True, 'corregido_por_nombre': True,
+                                   'origen': f'Número del nombre del PDF (el OCR leyó «{ficha["numero"]}»); verificar en el PDF'}
+            ficha['numero'] = nombre_pdf[1].zfill(3) if len(nombre_pdf[1]) < 3 else nombre_pdf[1]
+        elif nombre_pdf and not ficha.get('numero'):
+            ficha['numero'] = nombre_pdf[1].zfill(3) if len(nombre_pdf[1]) < 3 else nombre_pdf[1]
+            evidencia['numero'] = {'linea': original, 'origen': 'Número del nombre del PDF'}
+        return
+    # Título ilegible (sello o mancha encima): la fórmula fija del certificado domiciliario lo identifica.
+    plano = _plano((paginas[0] or '')[:3000])
+    if (formula := re.search(r'QUE\s+SUSCRIBE\s+CERTIFICA\s+QUE\b.{0,600}?\bTIENEN?\s+SU\s+DOMICILIO\b', plano, re.I)):
+        ficha['tipo'] = 'Certificado domiciliario'
+        evidencia['tipo'] = {'pagina': 1, 'linea': formula[0][:300], 'requiere_revision': True,
+                             'origen': 'Fórmula del certificado domiciliario (el título no se leyó); verificar en el PDF'}
+        evidencia.pop('titulo_documento', None)
+
+
 def completar_documento_especial(ficha, evidencia, paginas):
     """Contratos, certificados domiciliarios y términos de referencia: no llevan las etiquetas
     PARA/DE/ASUNTO de las cartas, así que sus datos salen de frases fijas del propio documento."""
@@ -1149,7 +1223,7 @@ TITULOS_SIN_CODIGO = (
 
 # Tipos que la lectura propone fuera de lectura.TIPOS: la API los registra en el catálogo para que la ficha
 # se pueda aprobar sin que el revisor tenga que crearlos a mano.
-TIPOS_RECONOCIDOS = frozenset({*TIPOS_CALIFICADOS, *(tipo for _, tipo in TITULOS_SIN_CODIGO), 'Correo electrónico',
+TIPOS_RECONOCIDOS = frozenset({*TIPOS_CALIFICADOS, *(tipo for _, tipo in TITULOS_SIN_CODIGO), *TITULOS_CON_NUMERO_SUELTO, 'Correo electrónico',
                                'Pedido de servicio', 'Pedido de compra', 'Orden de servicio', 'Orden de compra'})
 
 
@@ -1508,6 +1582,7 @@ def completar_desde_archivo(ficha, evidencia, original, origen, paginas=(), perm
                                   'origen': f'Fecha con el año del código (el OCR leyó «{fecha_texto[:4]}», anterior al archivo)'}
         except ValueError:
             pass
+    titulo_con_numero_suelto(ficha, evidencia, paginas, original)
     completar_documento_especial(ficha, evidencia, paginas)
     if paginas and not ficha.get('tipo') and es_documento_siga(paginas) \
             and (clase := re.search(r'^[ \t]*(PEDIDO\s+DE\s+(?:SERVICIO|COMPRA)|ORDEN\s+DE\s+(?:SERVICIO|COMPRA))\b', paginas[0][:1500], re.I | re.M)):
@@ -1583,6 +1658,15 @@ def completar_desde_archivo(ficha, evidencia, original, origen, paginas=(), perm
         ficha['remitente'] = entidad
         evidencia['remitente'] = {'pagina': 1, 'origen': 'Entidad del membrete o de las siglas del código (la firma no se leyó)',
                                   'linea': entidad}
+    if ficha.get('tipo') in TITULOS_CON_NUMERO_SUELTO:
+        # El certificado domiciliario lo expide y firma la Gerencia Municipal: siempre es emitido, aunque el
+        # título leído como destinatario («CERTIFICADO … GERENCIA MUNICIPAL») sugiera lo contrario.
+        if not ficha.get('remitente') or not re.search(r'gerencia\s+municipal', normalizar(ficha['remitente'])):
+            ficha['remitente'] = TAMBURCO_GM
+            evidencia['remitente'] = {'pagina': 1, 'linea': TAMBURCO_GM, 'requiere_revision': True,
+                                      'origen': 'Los certificados domiciliarios los expide la Gerencia Municipal'}
+        ficha['movimiento'] = 'Emitido'
+        evidencia['movimiento'] = {'origen': 'Lo certifica la Gerencia Municipal: documento emitido', 'linea': ficha['remitente']}
     if not ficha.get('movimiento') and paginas and any(ficha.get(c) for c in ('tipo', 'asunto', 'remitente')):
         # El archivo es el de la Gerencia Municipal: lo que no emite la Gerencia (sin sigla GM ni su firma) lo recibe.
         externo = bool(ficha.get('remitente')) and not re.search(r'gerencia\s+municipal|gerente\s+municipal|choque\s+durand',
@@ -2639,6 +2723,8 @@ def fecha_sello(pil, tesseract, anio=None, tiempo=20):
 
 
 ANCLA_LUGAR = re.compile(r'^\W*[tvj1l]?a[mn]r?n?bu[rn]', re.I)
+# «27 de marzo», «27 de Marzo del 2045»: ubica la línea de la fecha aunque el sello tape «Tamburco».
+DIA_DE_MES = re.compile(r'(?<![0-9a-z])(\d{1,2}) ?d[eo] ?([a-z]{4,10})\b')
 
 
 def fecha_suelta(texto, anio):
@@ -2658,7 +2744,129 @@ def fecha_suelta(texto, anio):
             return date(int(año), mes, int(dia)).isoformat()
         except ValueError:
             continue
-    return None
+    return fecha_lugar_tolerante(texto, anio)
+
+
+# Solo en la línea «Tamburco, 10 de octubre…» tapada por el sello: el «1» del día sale como i/l/h/+
+# pegado a la palabra del lugar («Tamburcoi0», «TamburcoiH0», «Tambútco +0»).
+DIGITOS_DIA_LUGAR = str.maketrans({'o': '0', 'd': '0', 'q': '0', 'l': '1', 'i': '1', '|': '1', '!': '1', 'h': '1', '+': '1',
+                                   'z': '2', 's': '5', 'b': '8'})
+# «ostbre», «osbre», «ocuibre» → octubre: la terminación «bre» y la inicial bastan para los cuatro meses en -bre.
+INICIAL_MES_BRE = {'s': 9, 'o': 10, 'n': 11, 'd': 12}
+
+
+def fecha_lugar_tolerante(texto, anio):
+    """Segunda oportunidad para «Tamburco, 10 de octubre del 2025» leída a través del sello RECIBIDO:
+    'Tambutcel0 dé octubre del 2025', 'TamburcoiH0 de.ostbre del 2005', 'Tambútco +0 dé oćuibre'.
+    Exige la palabra del lugar al inicio y el año del número del documento (el de la lectura suele salir mal).
+    Una sola lectura no basta: fecha_linea_lugar y fecha_con_ia votan entre varias."""
+    if not anio:
+        return None
+    plano = re.sub(r'[^a-z0-9|!+]+', ' ', normalizar(texto)).strip()
+    m = re.match(r'([tvj1l]?a[mn]r?n?bu\S*?)(?:\s+([0-9odqlizsbh|!+]{1,2})|([0-9odqlizsbh|!+]{2}))\s*d[eoa]?\s+([a-z]{4,10})\b', plano)
+    if not m:
+        return None
+    dia = (m[2] or m[3]).translate(DIGITOS_DIA_LUGAR)
+    palabra = m[4]
+    mes = mes_ocr(palabra)
+    if not mes and palabra.endswith('bre') and 5 <= len(palabra) <= 10:
+        mes = INICIAL_MES_BRE.get(palabra[0])
+    if not dia.isdigit() or not mes:
+        return None
+    try:
+        return date(int(anio), mes, int(dia)).isoformat()
+    except ValueError:
+        return None
+
+
+def numero_junto_al_titulo(pil, tesseract, tiempo=15):
+    """«N° 003» impreso solo, a la derecha y encima del título (certificados domiciliarios): la lectura de la
+    página entera lo salta por pequeño. Se recorta la esquina superior derecha y se lee en varias versiones
+    (con y sin tinta de color, p. ej. el sello rojo «CARGO»; dos escalas). Solo se acepta el número que se
+    repite en al menos dos lecturas y supera a cualquier otro. Devuelve (número o None, línea leída)."""
+    from PIL import Image, ImageOps
+    esquina = pil.convert('RGB').crop((int(pil.width * .5), int(pil.height * .04), pil.width, int(pil.height * .3)))
+    gris = ImageOps.autocontrast(ImageOps.grayscale(esquina))
+    negra = ImageOps.autocontrast(ImageOps.grayscale(solo_tinta_negra(esquina)))
+    versiones = [gris, negra]
+    if esquina.width < 1600:  # escaneo de baja resolución: se amplía
+        versiones += [v.resize((v.width * 2, v.height * 2), Image.LANCZOS) for v in (gris, negra)]
+    votos, lineas = collections.Counter(), {}
+    for imagen in versiones:
+        for psm in ('6', '11'):
+            try:
+                texto = _ocr_zona(tesseract, imagen, ['--psm', psm], tiempo)
+            except (subprocess.SubprocessError, OSError):
+                continue
+            for linea in texto.splitlines():
+                if (m := NUMERO_SUELTO.match(linea.strip())) and any(c.isdigit() for c in m[1]):
+                    numero = m[1].lower().translate(DIGITOS_OCR)
+                    votos[numero] += 1
+                    lineas.setdefault(numero, linea.strip())
+    if not votos:
+        return None, ''
+    (numero, cuenta), *resto = votos.most_common(2)
+    if cuenta >= 2 and (not resto or cuenta > resto[0][1]):
+        return numero, lineas[numero]
+    return None, ' / '.join(lineas.values())
+
+
+def fecha_cierre_certificado(pil, tesseract, tiempo=15):
+    """«TAMBURCO, 15 DE SEPTIEMBRE DEL 2025» sobre la firma de un certificado: a veces la lectura de la página
+    entera se corta antes (firma, sello y pie de página). Se lee la mitad inferior derecha en varias versiones;
+    solo vale la fecha que se repite en al menos dos lecturas y supera a cualquier otra. (fecha o None, línea)."""
+    from PIL import ImageOps
+    zona = pil.convert('RGB').crop((int(pil.width * .3), int(pil.height * .45), pil.width, int(pil.height * .9)))
+    gris = ImageOps.autocontrast(ImageOps.grayscale(zona))
+    negra = ImageOps.autocontrast(ImageOps.grayscale(solo_tinta_negra(zona)))
+    votos, lineas = collections.Counter(), {}
+    for imagen in (gris, negra):
+        for psm in ('6', '4'):
+            try:
+                texto = _ocr_zona(tesseract, imagen, ['--psm', psm], tiempo)
+            except (subprocess.SubprocessError, OSError):
+                continue
+            for linea in texto.splitlines():
+                if re.search(r'\b[tvj1l]?a[mn]r?n?bu[rn]', linea, re.I) and (fecha := fecha_suelta(linea, None)) \
+                        and anio_minimo_archivo() <= int(fecha[:4]) <= date.today().year + 1:
+                    votos[fecha] += 1
+                    lineas.setdefault(fecha, linea.strip())
+    if not votos:
+        return None, ''
+    (fecha, cuenta), *resto = votos.most_common(2)
+    if cuenta >= 2 and (not resto or cuenta > resto[0][1]):
+        return fecha, lineas[fecha]
+    return None, ''
+
+
+def completar_numero_junto_al_titulo(ficha, evidencia, obtener_pdf):
+    """Certificado sin número o sin fecha: los busca en la imagen (esquina del título y línea del cierre).
+    True si se intentó leer."""
+    import pypdfium2
+    falta = not ficha.get('numero') or not ficha.get('fecha')
+    if not falta or ficha.get('tipo') not in TITULOS_CON_NUMERO_SUELTO or not (tesseract := tesseract_ejecutable()):
+        return False
+    try:
+        with PDFIUM_LOCK:
+            pagina = pypdfium2.PdfDocument(obtener_pdf())[0]
+            pil = pagina.render(scale=min(300 / 72, 3600 / max(pagina.get_size()))).to_pil()
+    except (RuntimeError, OSError, pypdfium2.PdfiumError):
+        return False
+    if not ficha.get('numero'):
+        numero, linea = numero_junto_al_titulo(pil, tesseract)
+        if numero:
+            ficha['numero'] = numero
+            evidencia['numero'] = {'pagina': 1, 'linea': linea, 'requiere_revision': True,
+                                   'origen': 'Número impreso junto al título, leído en la esquina de la página; verificar en el PDF'}
+    if not ficha.get('fecha'):
+        fecha, linea = fecha_cierre_certificado(pil, tesseract)
+        if fecha:
+            ficha['fecha'] = fecha
+            evidencia['fecha'] = {'pagina': 1, 'linea': linea, 'origen': 'Lugar y fecha sobre la firma, leídos en la imagen; verificar en el PDF'}
+            if not ficha.get('anio'):
+                ficha['anio'] = int(fecha[:4])
+                evidencia['anio'] = {'origen': 'Año de la fecha del documento (el código no lleva año)', 'linea': fecha}
+    return True
 
 
 def fecha_linea_lugar(pil, tesseract, anio=None, tiempo=20):
@@ -2675,19 +2883,37 @@ def fecha_linea_lugar(pil, tesseract, anio=None, tiempo=20):
     largo = max(60, pil.width // 20)
     versiones = [gris, _sin_lineas(gris, largo), negra, _sin_lineas(negra, largo)]
     anclas = {}
+    # Si el sello tapa justo «Tamburco» («O, 27 de Marzo del 20455»), la línea se ubica por
+    # «<día> de <mes>»; luego pasa por la misma votación que las demás.
+    por_fecha = {}
     for imagen in versiones[:2]:
         for psm in ('11', '6'):
             try:
                 tsv = _ocr_zona(tesseract, imagen, ['--psm', psm, '-c', 'tessedit_create_tsv=1'], tiempo)
             except (subprocess.SubprocessError, OSError):
                 continue
+            lineas = collections.defaultdict(list)
             for fila in csv.DictReader(io.StringIO(tsv), delimiter='\t', quoting=csv.QUOTE_NONE):
-                if ANCLA_LUGAR.match(fila.get('text') or '') and str(fila.get('top', '')).isdigit():
-                    x, y, alto = int(fila['left']), int(fila['top']), int(fila['height'])
-                    # La fecha va en la cabecera (no «Municipalidad Distrital de Tamburco» del cuerpo).
-                    # Va alineada a la derecha: el «TAMBURCO» del logo, a la izquierda, no cuenta.
-                    if 12 <= alto <= pil.height // 40 and y < pil.height * .32 and x > pil.width * .35:
-                        anclas.setdefault(y // max(alto, 1), (x, y, alto))
+                if not str(fila.get('top', '')).isdigit() or not (fila.get('text') or '').strip():
+                    continue
+                x, y, alto = int(fila['left']), int(fila['top']), int(fila['height'])
+                # La fecha va en la cabecera (no «Municipalidad Distrital de Tamburco» del cuerpo).
+                # Va alineada a la derecha: el «TAMBURCO» del logo, a la izquierda, no cuenta.
+                if not (12 <= alto <= pil.height // 40 and y < pil.height * .32 and x > pil.width * .35):
+                    continue
+                if ANCLA_LUGAR.match(fila['text']):
+                    anclas.setdefault(y // max(alto, 1), (x, y, alto))
+                lineas[(fila.get('block_num'), fila.get('par_num'), fila.get('line_num'))].append((x, y, alto, fila['text']))
+            for palabras in lineas.values():
+                palabras.sort()
+                texto = normalizar(' '.join(p[3] for p in palabras))
+                m = DIA_DE_MES.search(texto)
+                if m and mes_ocr(m[2]) and 1 <= int(m[1]) <= 31:
+                    x, y, alto = palabras[0][0], min(p[1] for p in palabras), sorted(p[2] for p in palabras)[len(palabras) // 2]
+                    por_fecha.setdefault(y // max(alto, 1), (max(0, x - 3 * alto), y, alto))
+    for clave, valor in por_fecha.items():
+        if not any(abs(clave - otra) <= 1 for otra in anclas):
+            anclas[clave] = valor
     votos, lecturas = collections.Counter(), {}
     for x, y, alto in list(anclas.values())[:3]:
         for arriba, abajo in ((.35, .35), (.25, .15)):

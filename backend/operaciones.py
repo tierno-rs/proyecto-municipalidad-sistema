@@ -244,7 +244,7 @@ def alertas(usuario: Usuario):
 
 @router.get('/reporte')
 def reporte(usuario: Usuario, formato: Literal['csv','pdf','xlsx']='csv', clase: Literal['documentos','expedientes']='documentos',
-            anio: int | None=Query(None,ge=1900,le=9999), tipo: str=Query('',max_length=80),
+            anio: int | None=Query(None,ge=2000,le=2100), tipo: str=Query('',max_length=80),
             movimiento: Literal['','Emitido','Recibido']='', desde: date | None=None,hasta: date | None=None,
             estado: Literal['','pendiente','en_atencion','concluido']='',responsable_id: str=Query('',max_length=32)):
     if usuario['rol'] not in ('admin','revisor'):
@@ -304,7 +304,7 @@ def reporte(usuario: Usuario, formato: Literal['csv','pdf','xlsx']='csv', clase:
 class UbicacionBloque(BaseModel):
     """«Cartas 001 a 120 de 2024 → Estante 2, Caja 5»: asigna la ubicación física a un grupo de fichas aprobadas."""
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
-    anio: int | None = Field(default=None, ge=1900, le=9999)
+    anio: int | None = Field(default=None, ge=2000, le=2100)
     tipo: str = Field(default='', max_length=80)
     movimiento: Literal['', 'Emitido', 'Recibido'] = ''
     numero_desde: int | None = Field(default=None, ge=0, le=99999999)

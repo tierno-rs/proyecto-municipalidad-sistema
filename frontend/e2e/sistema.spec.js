@@ -10,7 +10,7 @@ test('recorrido municipal completo en base aislada',async({page})=>{
   await page.getByLabel('Correo electrónico').fill('admin@e2e.local');
   await page.locator('input[name="password"]').fill('PruebaE2E2026!');
   await page.getByRole('button',{name:'Ingresar al archivo'}).click();
-  await expect(page.getByRole('heading',{name:'Archivo de Gerencia',exact:true})).toBeVisible();
+  await expect(page.getByRole('heading',{name:/^Buen(os|as) (días|tardes|noches)/})).toBeVisible();
   await page.screenshot({path:'test-results/inicio-ux-desktop.png',fullPage:true});
   // Cambiar la contraseña propia: con la actual equivocada se rechaza y no cambia nada.
   await page.getByRole('button',{name:'Cambiar contraseña'}).click();
@@ -29,14 +29,14 @@ test('recorrido municipal completo en base aislada',async({page})=>{
   await page.setViewportSize({width:1280,height:800});
   await page.getByRole('button',{name:'Administración',exact:true}).click();
   await page.getByRole('button',{name:'Crear usuario',exact:true}).click();
-  const form=page.locator('form.formulario-clave');
+  const form=page.locator('form.formulario-usuario');
   await form.getByLabel('Nombre completo').fill('Usuario de navegador');
   await form.getByLabel('Correo electrónico').fill('navegador@e2e.local');
   await form.getByLabel('Contraseña inicial').fill('ArchivoSeguro-2026');
   await form.getByRole('button',{name:'Mostrar contraseña'}).click();
   await expect(form.locator('input[name="clave"]')).toHaveAttribute('type','text');
   await form.getByRole('button',{name:'Ocultar contraseña'}).click();
-  await form.getByRole('button',{name:'Guardar usuario'}).click();
+  await form.getByRole('button',{name:'Crear cuenta'}).click();
   await expect(page.getByText('Usuario creado con los permisos seleccionados.')).toBeVisible();
   const usuario=page.getByRole('row').filter({hasText:'navegador@e2e.local'});
   page.once('dialog',d=>d.accept());
@@ -140,7 +140,7 @@ test('recorrido municipal completo en base aislada',async({page})=>{
   await expect(page.getByText('editar expediente',{exact:true})).toBeVisible();
   // Ubicación física en bloque: primero la vista previa, luego la asignación.
   const ubicacion=page.locator('.ubicacion-bloque');
-  await ubicacion.getByLabel('Año',{exact:true}).fill('2026');
+  await ubicacion.getByLabel('Año de los documentos').selectOption('2026');
   await ubicacion.getByLabel('Tipo para ubicación').selectOption('Carta');
   await ubicacion.getByLabel('Desde el N°').fill('987');
   await ubicacion.getByLabel('Hasta el N°').fill('987');
@@ -153,7 +153,7 @@ test('recorrido municipal completo en base aislada',async({page})=>{
   await page.screenshot({path:'test-results/expedientes-desktop.png',fullPage:true});
   await page.setViewportSize({width:390,height:844});
   await page.getByRole('button',{name:'Inicio',exact:true}).click();
-  await expect(page.getByRole('heading',{name:'Archivo de Gerencia',exact:true})).toBeVisible();
+  await expect(page.getByRole('heading',{name:/^Buen(os|as) (días|tardes|noches)/})).toBeVisible();
   await page.screenshot({path:'test-results/inicio-mobile.png',fullPage:true});
   expect(listadosCompletos).toEqual([]);
 });
@@ -164,7 +164,7 @@ for(const rol of ['consulta','registro','revisor']){
     await page.getByLabel('Correo electrónico').fill(rol+'@e2e.local');
     await page.locator('input[name="password"]').fill('PruebaE2E2026!');
     await page.getByRole('button',{name:'Ingresar al archivo'}).click();
-    await expect(page.getByRole('heading',{name:'Archivo de Gerencia',exact:true})).toBeVisible();
+    await expect(page.getByRole('heading',{name:/^Buen(os|as) (días|tardes|noches)/})).toBeVisible();
     await expect(page.getByRole('button',{name:'Administración',exact:true})).toHaveCount(0);
     expect((await page.request.get('/api/gestion/usuarios')).status()).toBe(403);
     expect((await page.request.get('/api/operaciones/papelera')).status()).toBe(403);
@@ -174,7 +174,7 @@ for(const rol of ['consulta','registro','revisor']){
       await page.getByRole('button',{name:/^Carga y revisión/}).click();
       await expect(page.getByRole('button',{name:'Elegir PDF',exact:true})).toBeVisible();
     }
-    await page.getByRole('button',{name:/^Expedientes/}).click();
+    await page.getByRole('navigation',{name:'Secciones del archivo'}).getByRole('button',{name:/^Expedientes/}).click();
     if(rol==='consulta'){
       await expect(page.getByRole('button',{name:'Nuevo expediente',exact:true})).toHaveCount(0);
       await expect(page.getByRole('link',{name:'Descargar PDF',exact:true})).toHaveCount(0);

@@ -1,7 +1,7 @@
 import ProteccionInterfaz from './ProteccionInterfaz';
 import Avance from './Avance';
 import Expedientes from './Operaciones';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource/instrument-sans/400.css';
 import '@fontsource/instrument-sans/500.css';
@@ -12,7 +12,10 @@ import './styles.css';
 import { plural } from './texto';
 import './ux.css';
 import './diseno.css';
-import { Gestion, Historial, CargasServidor } from './Gestion';
+import './tema.css';
+import './acceso.css';
+import './interior.css';
+import { Gestion, Historial, CargasServidor, ROLES } from './Gestion';
 import NombreDocumento from './NombreDocumento';
 import { PanelIA, AsistenteArchivo } from './Inteligencia';
 
@@ -32,6 +35,12 @@ const pantallas = [
   ['expedientes', 'Expedientes', 'folder_special'],
   ['asistente', 'Consultar con IA', 'auto_awesome'],
 ];
+// Una línea bajo cada sección del menú: dice para qué sirve sin tener que entrar.
+const DESCRIPCION_PANTALLA = {
+  inicio: 'Resumen y búsqueda', carga: 'Sube PDF y aprueba fichas', avance: 'Cifras del trabajo',
+  expedientes: 'Trámites y reportes', asistente: 'Pregunta con tus palabras', gestion: 'Usuarios y respaldos',
+};
+const iniciales = nombre => String(nombre || '?').trim().split(/\s+/).filter(Boolean).slice(0, 2).map(p => p[0]).join('').toUpperCase() || '?';
 const campos = [
   ['tipo', 'Tipo documental', 'tipos'], ['numero', 'Número'], ['anio', 'Año'],
   ['siglas', 'Siglas'], ['fecha', 'Fecha'], ['movimiento', 'Movimiento', movimientos],
@@ -43,7 +52,27 @@ const requeridos = ['tipo', 'numero', 'anio', 'asunto', 'movimiento'];
 const TIPOS_CON_DESTINATARIO = ['carta', 'carta multiple', 'memorando', 'memorando multiple', 'oficio', 'informe',
   'conformidad de servicio', 'conformidad de compra'];
 const sinTildes = texto => String(texto || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
-const filtrosIniciales = { q: '', numero: '', rol: '', anio: '', tipo: '', movimiento: '' };
+function saludo() {
+  const hora = Number(new Date().toLocaleString('en-US', { hour: 'numeric', hour12: false, timeZone: 'America/Lima' }));
+  return hora < 12 ? 'Buenos días' : hora < 19 ? 'Buenas tardes' : 'Buenas noches';
+}
+const MESES_CORTOS = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'set', 'oct', 'nov', 'dic'];
+function fechaLegible(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso));
+  return m ? `${Number(m[3])} ${MESES_CORTOS[Number(m[2]) - 1]} ${m[1]}` : String(iso);
+}
+const filtrosIniciales = { q: '', numero: '', rol: '', anio: '', tipo: '', movimiento: '', mes: '', desde: '', hasta: '' };
+const MESES = ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
+// El mes (AAAA-MM) se envía como el rango de fechas de ese mes; el servidor filtra por la fecha del documento.
+function criteriosParaServidor(criterios) {
+  const { mes, ...resto } = criterios;
+  if (!mes) return resto;
+  const [anio, numeroMes] = mes.split('-').map(Number);
+  const ultimo = new Date(anio, numeroMes, 0).getDate();
+  return { ...resto, desde: `${mes}-01`, hasta: `${mes}-${String(ultimo).padStart(2, '0')}` };
+}
+function nombreMes(mes) { const [anio, n] = mes.split('-'); return `${MESES[Number(n) - 1]} de ${anio}`; }
+const fechaCorta = valor => valor.split('-').reverse().join('/');
 const nombre = doc => doc.nombre || doc.original;
 const ruta = niveles => ['Archivo de Gerencia', ...niveles].join(' / ');
 
@@ -86,6 +115,21 @@ async function api(path, options = {}) {
   return tipo.startsWith('application/pdf') || tipo.startsWith('image/') ? response.blob() : response.json();
 }
 
+// Ilustración del inicio de sesión: documentos que flotan y uno que se archiva en la carpeta.
+// Es decorativa (aria-hidden); con «reducir movimiento» queda quieta.
+function IlustracionArchivo() {
+  const lineas = n => Array.from({ length: n }, (_, i) => <i key={i} />);
+  return <div className="ilustracion-archivo" aria-hidden="true">
+    <div className="hoja hoja-doc"><b>DOC</b>{lineas(3)}</div>
+    <div className="hoja hoja-informe"><b>INFORME</b>{lineas(4)}</div>
+    <div className="hoja hoja-memorando"><b>MEMORANDO</b>{lineas(3)}</div>
+    <div className="hoja hoja-viajera"><b>CARTA</b>{lineas(3)}</div>
+    <div className="carpeta-archivo"><span className="carpeta-pestana" /><span className="carpeta-frente">ARCHIVO DE GERENCIA</span></div>
+    <div className="hoja hoja-acta"><b>ACTA</b>{lineas(3)}</div>
+    <span className="destello destello-1">✦</span><span className="destello destello-2">✦</span><span className="destello destello-3">✦</span>
+  </div>;
+}
+
 function Login({ alIngresar }) {
   const [error, setError] = useState('');
   const [aviso, setAviso] = useState('');
@@ -123,32 +167,45 @@ function Login({ alIngresar }) {
     }
     finally { setBusy(false); }
   }
+  const [mayusculas, setMayusculas] = useState(false);
+  const revisarMayusculas = event => setMayusculas(Boolean(event.getModifierState?.('CapsLock')));
   return <section className="acceso">
-    <aside className="acceso-identidad">
-      <span className="acceso-entidad">GESTIÓN DOCUMENTAL</span>
+    <div className="acceso-tarjeta">
+    <aside className="acceso-panel">
+      <div className="acceso-marca"><img src="/logo-tamburco.png?v=original" width="44" height="50" alt="Escudo de la Municipalidad Distrital de Tamburco" /><span>Municipalidad Distrital<br />de Tamburco</span></div>
+      <span className="acceso-etiqueta">Gestión documental</span>
       <h2>Archivo digital<br />de Gerencia</h2>
       <p>Encuentra y organiza la documentación de tu área en un solo lugar.</p>
-      <div className="acceso-ilustracion" aria-hidden="true"><Icono nombre="folder_open" /><span>Archivo de Gerencia<small>Documentos · Carpetas · Consultas</small></span><Icono nombre="check_circle" /></div>
+      <IlustracionArchivo />
+      <div className="acceso-chip"><Icono nombre="folder_copy" /><span><strong>Archivo de Gerencia</strong><small>Documentos · Carpetas · Consultas</small></span><Icono nombre="verified" /></div>
     </aside>
+    <div className="acceso-formulario">
     <form ref={formulario} className="login" onSubmit={ingresar} aria-busy={busy}>
       <h1>{recuperar ? 'Recuperar contraseña' : 'Iniciar sesión'}</h1>
-      <p className="suave">{recuperar ? 'El administrador puede restablecer la contraseña de tu cuenta.' : 'Ingresa tu correo y contraseña para continuar.'}</p>
-      {error && <p role="alert" className="error">{error}</p>}
-      {aviso && <p role="status" className="destino">{aviso}</p>}
-      {!recuperar && <label>Correo electrónico<input type="email" name="email" placeholder="nombre@ejemplo.gob.pe" autoComplete="username" maxLength={254} disabled={busy} required /></label>}
+      <p className="suave">{recuperar ? 'Por seguridad, solo el administrador del archivo puede restablecer tu contraseña.' : 'Ingresa tu correo y contraseña para continuar.'}</p>
+      {error && <p role="alert" className="error acceso-alerta"><Icono nombre="error" />{error}</p>}
+      {aviso && <p role="status" className="destino acceso-alerta"><Icono nombre="info" />{aviso}</p>}
       {!recuperar && <>
+        <label htmlFor="correo-acceso">Correo electrónico</label>
+        <div className="campo-acceso"><Icono nombre="mail" /><input id="correo-acceso" type="email" name="email" placeholder="nombre@munitamburco.gob.pe" autoComplete="username" maxLength={254} disabled={busy} autoFocus required /></div>
         <label htmlFor="clave-acceso">Contraseña</label>
-        <div className="clave-acceso"><input id="clave-acceso" type={visible ? 'text' : 'password'} name="password" placeholder="Ingresa tu contraseña" autoComplete="current-password" disabled={busy} required />
-          <button type="button" disabled={busy} aria-label={visible ? 'Ocultar contraseña' : 'Mostrar contraseña'} aria-pressed={visible} onClick={() => setVisible(!visible)}><Icono nombre={visible ? 'visibility_off' : 'visibility'} /></button>
+        <div className="campo-acceso clave-acceso"><Icono nombre="lock" /><input id="clave-acceso" type={visible ? 'text' : 'password'} name="password" placeholder="Tu contraseña" autoComplete="current-password" disabled={busy} required onKeyUp={revisarMayusculas} onKeyDown={revisarMayusculas} onBlur={() => setMayusculas(false)} />
+          <button type="button" disabled={busy} aria-label={visible ? 'Ocultar contraseña' : 'Mostrar contraseña'} aria-pressed={visible} title={visible ? 'Ocultar contraseña' : 'Mostrar contraseña'} onClick={() => setVisible(!visible)}><Icono nombre={visible ? 'visibility_off' : 'visibility'} /></button>
         </div>
+        {mayusculas && <p className="aviso-mayusculas" role="status"><Icono nombre="keyboard_capslock" />Tienes activadas las mayúsculas (Bloq Mayús).</p>}
         <label className="recordar-acceso"><input name="recordar" type="checkbox" disabled={busy} />Mantener mi sesión en este equipo</label>
+        <button className="primario boton-ingresar" disabled={busy}>{busy ? <><span className="girando" aria-hidden="true" />Ingresando…</> : <>Ingresar al archivo<Icono nombre="arrow_forward" /></>}</button>
+        <button className="enlace-acceso" type="button" disabled={busy} onClick={() => cambiarModo(true)}>¿Olvidaste tu contraseña?</button>
       </>}
-      {!recuperar && <button className="primario" disabled={busy}>{busy ? 'Procesando…' : 'Ingresar al archivo'}<Icono nombre="arrow_forward" /></button>}
-      <button className="enlace-acceso" type="button" disabled={busy} onClick={() => cambiarModo(!recuperar)}>
-        {recuperar ? 'Volver a iniciar sesión' : '¿Olvidaste tu contraseña?'}
-      </button>
-      <small className="acceso-ayuda">Acceso del personal autorizado de la Gerencia Municipal.</small>
+      {recuperar && <>
+        <ol className="pasos-recuperar"><li>Comunícate con el administrador del archivo de la Gerencia.</li><li>Te asignará una contraseña nueva.</li><li>Ingresa con ella y cámbiala desde «Cambiar contraseña».</li></ol>
+        <button className="primario boton-ingresar" type="button" onClick={() => cambiarModo(false)}><Icono nombre="arrow_back" />Volver a iniciar sesión</button>
+      </>}
+      {!recuperar && <p className="acceso-ayuda"><Icono nombre="help" /><span>¿Aún no tienes cuenta? Pídele acceso al <strong>administrador del archivo</strong>.</span></p>}
+      <small className="acceso-pie">Acceso del personal autorizado de la Gerencia Municipal.</small>
     </form>
+    </div>
+    </div>
   </section>;
 }
 
@@ -297,7 +354,7 @@ function FichasIncompletas({ corregir, recarga }) {
   const items = Array.isArray(datos?.items) ? datos.items.filter(doc => Array.isArray(doc.faltantes) && doc.faltantes.length) : [];
   if (!items.length || items.length !== datos.items.length) return null;
   return <div className="fichas-incompletas">
-    <div className="encabezado-seccion"><h2 id="incompletas-inicio">Fichas incompletas <span className="menu-contador">{datos.total}</span></h2></div>
+    <div className="encabezado-seccion"><h2 id="incompletas-inicio"><Icono nombre="edit_note" />Fichas incompletas <span className="menu-contador">{datos.total}</span></h2></div>
     <p className="suave">Archivadas sin fecha o sin destinatario. Ábrelas, busca el dato en el PDF y completa la ficha.</p>
     <ul className="cola-inicio">{items.slice(0, todas ? 100 : 5).map(doc => <li key={doc.id}>
       <button type="button" onClick={() => corregir(doc)}>
@@ -326,13 +383,17 @@ function Registros({ docs, abrir, carpeta, destacado, vacio = 'No hay documentos
     ref={doc.id === destacado ? elemento => elemento?.scrollIntoView({ block: 'nearest' }) : undefined}>
     <div className="documento-contenido">
       <div className="documento-cabecera"><span className="documento-icono"><Icono nombre="picture_as_pdf" /></span>
-        <div><span className="estado">{doc.ficha.movimiento || 'Pendiente'}</span>
+        <div><span className={'estado estado-' + String(doc.ficha.movimiento || 'pendiente').toLowerCase()}>{doc.ficha.movimiento || 'Pendiente'}</span>
           <h3><button className="documento-titulo" type="button" onClick={() => abrir(doc)}>{nombre(doc)}</button></h3>
         </div>
       </div>
       <p className="documento-asunto">{doc.ficha.asunto}</p>
-      <small>{[doc.ficha.fecha, doc.ficha.presentado_por && 'Presentado por ' + doc.ficha.presentado_por,
-        doc.ficha.remitente && 'De ' + doc.ficha.remitente, doc.ficha.destinatario && 'Para ' + (doc.ficha.destinatario.includes('; ') ? doc.ficha.destinatario.split('; ')[0] + ` y ${doc.ficha.destinatario.split('; ').length - 1} más` : doc.ficha.destinatario)].filter(Boolean).join(' · ')}</small>
+      <ul className="documento-datos">{[
+        ['event', 'Fecha', doc.ficha.fecha && fechaLegible(doc.ficha.fecha)],
+        ['person', 'De', doc.ficha.remitente],
+        ['send', 'Para', doc.ficha.destinatario && (doc.ficha.destinatario.includes('; ') ? doc.ficha.destinatario.split('; ')[0] + ` y ${doc.ficha.destinatario.split('; ').length - 1} más` : doc.ficha.destinatario)],
+        ['badge', 'Presentado por', doc.ficha.presentado_por],
+      ].filter(d => d[2]).map(([icono, etiqueta, valor]) => <li key={etiqueta} title={etiqueta + ': ' + valor}><Icono nombre={icono} /><span><span className="visualmente-oculto">{etiqueta}: </span>{valor}</span></li>)}</ul>
       {carpeta && doc.carpeta && <p className="ruta-registro"><Icono nombre="folder_open" />{ruta(doc.carpeta)}</p>}
       {doc.ficha.ubicacion_fisica && <p className="ruta-registro"><Icono nombre="inventory_2" />Ubicación física · {doc.ficha.ubicacion_fisica}</p>}
     </div>
@@ -553,7 +614,7 @@ function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar, 
               <button type="button" onClick={()=>{setCampo('asunto');setPaginaIA(lectura.documento.evidencia.asunto?.pagina || 1);}}>Verificar asunto en el PDF</button>
               {!ficha.asunto && <button type="button" disabled={busy || lectura.estado==='leyendo'} onClick={()=>{editados.current.delete('asunto');setIntento(n=>n+1);}}>Volver a reconocer el asunto</button>}
             </div></> : key === 'destinatario' && (ficha.destinatario || '').includes('; ') ? <><textarea {...props} rows={Math.min(8, (ficha.destinatario || '').split('; ').length + 1)} maxLength={2000} /><small className="suave">{(ficha.destinatario || '').split('; ').length} destinatarios, separados por «; ».</small></> : choices ? <select {...props}><option value="">Seleccionar</option>{choices.map(value => <option key={value}>{value}</option>)}</select>
-            : <input {...props} type={key === 'fecha' ? 'date' : key === 'anio' ? 'number' : 'text'} min={key === 'anio' ? anioMinimo || 2023 : undefined} max={key === 'anio' ? anioMaximo || new Date().getFullYear() + 1 : key === 'fecha' ? `${anioMaximo || new Date().getFullYear() + 1}-12-31` : undefined} step={key === 'anio' ? 1 : undefined} placeholder={key === 'anio' ? String(new Date().getFullYear()) : key === 'ubicacion_fisica' ? 'Indica estante, caja o archivador' : key === 'presentado_por' ? 'Solo si consta en el documento o cargo' : 'Sin dato legible en el documento'} pattern={key === 'numero' ? '[0-9]{1,8}(-[A-Za-z]{1,4})?' : undefined} />}
+            : <input {...props} type={key === 'fecha' ? 'date' : key === 'anio' ? 'number' : 'text'} min={key === 'anio' ? anioMinimo || 2023 : undefined} max={key === 'anio' ? anioMaximo || new Date().getFullYear() + 1 : key === 'fecha' ? `${anioMaximo || new Date().getFullYear() + 1}-12-31` : undefined} step={key === 'anio' ? 1 : undefined} placeholder={key === 'anio' ? 'Año del documento' : key === 'ubicacion_fisica' ? 'Indica estante, caja o archivador' : key === 'presentado_por' ? 'Solo si consta en el documento o cargo' : 'Sin dato legible en el documento'} pattern={key === 'numero' ? '[0-9]{1,8}(-[A-Za-z]{1,4})?' : undefined} />}
           {['fecha','remitente','destinatario','presentado_por','ubicacion_fisica'].includes(key) && <small className="suave">{lectura.documento.evidencia[key] ? (lectura.documento.evidencia[key].no_identificado ? lectura.documento.evidencia[key].linea : `Fuente: ${lectura.documento.evidencia[key].origen || 'Texto del PDF'} · Página ${lectura.documento.evidencia[key].pagina || 1}`) : key === 'fecha' ? 'No se encontró una fecha legible en el PDF. Complétala desde el cargo o el expediente, o déjala vacía.' : key === 'ubicacion_fisica' ? 'No consta en el PDF. Selecciona una ubicación del archivo físico.' : key === 'presentado_por' ? 'Solo se completa si el documento identifica expresamente al presentante.' : 'No se encontró una persona o dependencia identificable en el documento.'}</small>}
           {key === 'numero' && lectura.documento.evidencia.numero?.validacion === 'consenso_ocr' && <small className="suave">Encabezado comprobado con {lectura.documento.evidencia.numero.lecturas} lecturas OCR. Puedes contrastarlo seleccionando este campo.</small>}
           {key === 'movimiento' && <small className="suave">Respecto a Gerencia Municipal. {lectura.documento.evidencia.movimiento?.origen || 'Confirma quién emite y quién recibe.'}</small>}
@@ -696,6 +757,7 @@ function App() {
   const [docs, setDocs] = useState([]);
   const [cambiandoClave, setCambiandoClave] = useState(false);
   const [resumenArchivo,setResumenArchivo]=useState({aprobados:0,grupos:[]});
+  const totalAprobados = resumenArchivo.aprobados || resumenArchivo.grupos.reduce((n, g) => n + (g.cantidad || 0), 0);
   const [paginaCarpeta,setPaginaCarpeta]=useState(1);
   const [documentosCarpeta,setDocumentosCarpeta]=useState({items:[],total:0});
   const [cargandoCarpeta,setCargandoCarpeta]=useState(false);
@@ -759,7 +821,7 @@ function App() {
     api('/auth/usuario', { signal: controlador.signal }).then(setUser).catch(err => {
       if (!controlador.signal.aborted) { setUser(null); if (err.status !== 401) setError(err.message); }
     });
-    const vencida = () => setUser(null);
+    const vencida = () => { setSesion(null); setUser(null); };
     window.addEventListener('sesion-vencida', vencida);
     return () => { controlador.abort(); window.removeEventListener('sesion-vencida', vencida); };
   }, []);
@@ -772,7 +834,7 @@ function App() {
   },[user,pantalla]);
   async function cerrarSesion() {
     if (!permitirSalida()) return;
-    try { await api('/auth/salir', { method: 'POST' }); setUser(null); }
+    try { await api('/auth/salir', { method: 'POST' }); setSesion(null); setUser(null); }
     catch (err) { setError(err.message); }
   }
   const [eliminando, setEliminando] = useState(false);
@@ -841,8 +903,24 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
     requestAnimationFrame(() => { document.getElementById('contenido-principal')?.focus({ preventScroll: true }); window.scrollTo({ top: 0, behavior: 'instant' }); });
   }
   function abrirCarpeta(path, documento = null) { setPaginaCarpeta(1); setDestacado(documento); setNiveles(path); navegar('carpetas'); }
+  const limitesFecha = useMemo(() => {
+    const hoy = new Date(); const local = new Date(hoy.getTime() - hoy.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+    const conDatos = anios.map(Number).filter(Boolean);
+    return { hoy: local, mesMax: local.slice(0, 7), anioMin: conDatos.length ? Math.min(...conDatos) : 2000 };
+  }, [anios.join(',')]);
+  const errorFechas = (() => {
+    const { desde, hasta, mes } = filtros;
+    if (mes && !/^\d{4}-\d{2}$/.test(mes)) return 'Elige un mes válido del calendario.';
+    if (mes && (mes < `${limitesFecha.anioMin}-01` || mes > limitesFecha.mesMax)) return `Elige un mes entre enero de ${limitesFecha.anioMin} y el mes actual.`;
+    for (const [valor, nombre] of [[desde, 'inicial'], [hasta, 'final']]) {
+      if (valor && (valor.slice(0, 4) < String(limitesFecha.anioMin) || valor > limitesFecha.hoy)) return `La fecha ${nombre} debe estar entre el 01/01/${limitesFecha.anioMin} y hoy.`;
+    }
+    if (desde && hasta && desde > hasta) return 'La fecha «desde» no puede ser posterior a la fecha «hasta».';
+    return '';
+  })();
   async function buscar(event) {
     event.preventDefault();
+    if (errorFechas) return;
     await consultar(filtros);
   }
   async function buscarDesdeInicio(event) {
@@ -862,7 +940,7 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
     consultaActual.current = controlador;
     setBuscando(true);
     setResultados([]);
-    const query = new URLSearchParams(Object.entries(criterios).filter(([, value]) => value));
+    const query = new URLSearchParams(Object.entries(criteriosParaServidor(criterios)).filter(([, value]) => value));
     query.set('pagina', String(pagina)); query.set('limite', String(FILAS_POR_PAGINA));
     try {
       const docs = await api('/documentos?' + query, { signal: controlador.signal });
@@ -1039,12 +1117,18 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
         doc.estado !== 'aprobado' ? '. No quedan documentos por revisar.' : ''));
     setLote(prev => prev.map(item => item.documento?.id === guardado.id ? { ...item, documento: guardado } : item));
     // El listado se actualiza en segundo plano: el botón queda libre en cuanto se archiva la ficha.
-    recargar().catch(err => setError('El documento se aprobó. No se pudo actualizar el listado: ' + err.message));
-    if (doc.estado !== 'aprobado' && !siguiente) requestAnimationFrame(() => {
-      const bandeja = document.querySelector('.espacio-carga .panel-pendientes');
-      bandeja?.scrollIntoView({block:'start',behavior:'instant'});
-      bandeja?.focus({preventScroll:true});
-    });
+    const listado = recargar();
+    listado.catch(err => setError('El documento se aprobó. No se pudo actualizar el listado: ' + err.message));
+    if (doc.estado !== 'aprobado' && !siguiente) {
+      // Se repite cuando termina de cargar el listado: si llega tarde, cambia la altura de la página.
+      const irABandeja = () => requestAnimationFrame(() => requestAnimationFrame(() => {
+        const bandeja = document.querySelector('.espacio-carga .panel-pendientes');
+        bandeja?.scrollIntoView({block:'start',behavior:'instant'});
+        bandeja?.focus({preventScroll:true});
+      }));
+      irABandeja();
+      listado.then(irABandeja, () => {});
+    }
   }
   const puede = accion => sesion?.permisos.includes(accion);
   const tipos = sesion?.tipos?.length ? sesion.tipos : tiposPredeterminados;
@@ -1086,23 +1170,25 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
 
   return <>
     <a className="saltar-contenido" href="#contenido-principal">Ir al contenido</a>
-    <header className="cabecera"><div className="fila"><div className="identidad"><div className="logo-institucional"><img className="logo-municipal" src="/logo-tamburco.png?v=original" width="66" height="74" alt="Escudo de la Municipalidad Distrital de Tamburco" decoding="async" /></div><div className="identidad-texto"><strong>Gerencia Municipal</strong><p>Municipalidad Distrital de Tamburco</p></div></div>
+    {user !== null && <header className="cabecera"><div className="fila"><div className="identidad"><div className="logo-institucional"><img className="logo-municipal" src="/logo-tamburco.png?v=original" width="66" height="74" alt="Escudo de la Municipalidad Distrital de Tamburco" decoding="async" /></div><div className="identidad-texto"><strong>Gerencia Municipal</strong><p>Municipalidad Distrital de Tamburco</p></div></div>
       <span className="cabecera-archivo"><Icono nombre="folder_copy" />Archivo digital</span>
-      {user && <button onClick={cerrarSesion}>Cerrar sesión</button>}</div></header>
+      {user && <div className="usuario-chip" title={user.correo || ''}><span className="avatar" aria-hidden="true">{iniciales(user.nombre)}</span><span className="usuario-datos"><strong>{user.nombre || 'Mi cuenta'}</strong><small>{ROLES[user.rol]?.nombre || 'Personal de Gerencia'}</small></span></div>}
+      {user && <button className="boton-salir" onClick={cerrarSesion}><Icono nombre="logout" /><span>Cerrar sesión</span></button>}</div></header>}
     <div className={sesion ? 'espacio-gerencia' : undefined}>
     {sesion && <nav className="menu-gerencia" aria-label="Secciones del archivo">
       <div className="menu-titulo">Mi archivo</div>
       {pantallas.filter(([key]) => (key !== 'carga' || puede('cargar') || puede('aprobar')) && (key !== 'asistente' || iaHabilitada)).map(([key, label, icono]) =>
-      <button key={key} aria-current={pantalla === key ? 'page' : undefined} onClick={() => navegar(key)}>
-        <Icono nombre={icono} />{label}
+      <button key={key} aria-current={pantalla === key ? 'page' : undefined} onClick={() => navegar(key)} title={DESCRIPCION_PANTALLA[key]}
+        aria-label={label + (key === 'carga' && pendientes.length > 0 ? `, ${plural(pendientes.length, 'pendiente')}` : key === 'expedientes' && alertasTramites > 0 ? `, ${plural(alertasTramites, 'alerta')}` : '')}>
+        <Icono nombre={icono} /><span className="menu-texto">{label}<small>{DESCRIPCION_PANTALLA[key]}</small></span>
         {key === 'carga' && pendientes.length > 0 && <span className="menu-contador">{pendientes.length}</span>}
         {key === 'expedientes' && alertasTramites > 0 && <span className="menu-contador" title="Trámites vencidos o próximos a vencer">{alertasTramites}</span>}
       </button>)}
-      {user.rol === 'admin' && <button aria-current={pantalla === 'gestion' ? 'page' : undefined} onClick={() => navegar('gestion')}><Icono nombre="settings" />Administración</button>}
-      <div className="menu-pie"><Icono nombre="account_circle" /><span>{user.nombre || 'Mi cuenta'}<small>{user.rol === 'admin' ? 'Administrador' : 'Personal de Gerencia'}</small>
+      {user.rol === 'admin' && <button aria-current={pantalla === 'gestion' ? 'page' : undefined} onClick={() => navegar('gestion')} aria-label="Administración" title={DESCRIPCION_PANTALLA.gestion}><Icono nombre="settings" /><span className="menu-texto">Administración<small>{DESCRIPCION_PANTALLA.gestion}</small></span></button>}
+      <div className="menu-pie"><span className="avatar" aria-hidden="true">{iniciales(user.nombre)}</span><span>{user.nombre || 'Mi cuenta'}<small>{ROLES[user.rol]?.nombre || 'Personal de Gerencia'}</small>
         <button type="button" className="cambiar-clave" onClick={() => setCambiandoClave(true)}><Icono nombre="key" />Cambiar contraseña</button></span></div>
     </nav>}
-    <main id="contenido-principal" tabIndex={-1} className={"marco" + (pantalla === "inicio" ? " inicio-compacto" : "")}>
+    <main id="contenido-principal" tabIndex={-1} data-pantalla={user ? pantalla : undefined} className={user === null ? "pantalla-acceso" : "marco" + (pantalla === "inicio" ? " inicio-compacto" : "")}>
       {user === undefined && <p role="status">Verificando sesión…</p>}
       {error && user !== null && !sesion && <button type="button" onClick={() => {setError('');api('/auth/usuario').then(setUser).catch(e=>{if(e.status===401)setUser(null);else setError(e.message);});}}>Reintentar conexión</button>}
       {user === null && <Login alIngresar={setUser} />}
@@ -1114,29 +1200,50 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
       {!sesion && user && !error && <p role="status">Conectando con el archivo…</p>}
       {sesion?.reinicio_pendiente && <p className="aviso-reinicio" role="alert"><strong>El sistema se actualizó, pero el servidor sigue con la versión anterior.</strong> Reinicia el backend (cierra su ventana y vuelve a abrirlo) y luego pulsa Ctrl+F5. Mientras tanto, algunas acciones pueden fallar.</p>}
       {sesion && pantalla === 'inicio' && <section className="inicio-unificado">
-        <div className="inicio-titulo inicio-bienvenida"><div><h1>Archivo de Gerencia</h1><p className="suave">Busca, consulta y organiza tus documentos.</p></div></div>
+        <div className="inicio-titulo inicio-bienvenida bienvenida-destacada"><div>
+          <p className="saludo-fecha"><Icono nombre="calendar_today" />{(f => f.charAt(0).toUpperCase() + f.slice(1))(new Date().toLocaleDateString('es-PE', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'America/Lima' }))}</p>
+          <h1>{saludo()}{user?.nombre ? ', ' + user.nombre.trim().split(/\s+/)[0] : ''}</h1>
+          <p className="suave">Bienvenido al Archivo de Gerencia. ¿Qué necesitas hacer hoy?</p>
+        </div>
+          <dl className="cifras-bienvenida">
+            <div><dt>Documentos aprobados</dt><dd>{totalAprobados.toLocaleString('es-PE')}</dd></div>
+            <div><dt>Por revisar</dt><dd>{pendientes.length.toLocaleString('es-PE')}</dd></div>
+            <div><dt>Del {anioActual}</dt><dd>{resumenArchivo.grupos.filter(g => Number(g.anio) === anioActual).reduce((n, g) => n + (g.cantidad || 0), 0).toLocaleString('es-PE')}</dd></div>
+          </dl>
+        </div>
         <div className="inicio-vistas" role="group" aria-label="Organizar el inicio">
           {[['resumen','Resumen','dashboard'],['buscar','Buscar','search'],['carpetas','Carpetas','folder_open']].map(([clave,texto,icono])=><button key={clave} type="button" aria-pressed={vistaInicio === clave} onClick={() => setVistaInicio(clave)}><Icono nombre={icono} />{texto}</button>)}
         </div>
       </section>}
       {sesion && pantalla === 'inicio' && vistaInicio === 'resumen' && <>
+        <nav className="accesos-rapidos" aria-label="Accesos rápidos">
+          {[
+            ['upload_file', 'Cargar PDF', 'Sube escaneos y el sistema los lee', () => { setRevision(null); navegar('carga'); }, puede('cargar')],
+            ['fact_check', 'Revisar fichas', pendientes.length ? plural(pendientes.length, 'ficha esperando', 'fichas esperando') : 'No hay fichas pendientes', () => navegar('carga'), puede('aprobar'), pendientes.length],
+            ['auto_awesome', 'Preguntar a la IA', 'Encuentra documentos con tus palabras', () => navegar('asistente'), iaHabilitada],
+            ['folder_copy', 'Expedientes', 'Trámites, plazos y reportes', () => navegar('expedientes'), true],
+          ].filter(a => a[4]).map(([icono, titulo, detalle, accion, , contador]) => <button type="button" key={titulo} className={'acceso-rapido acceso-' + icono} onClick={accion}>
+            <span className="acceso-rapido-icono"><Icono nombre={icono} />{contador > 0 && <span className="acceso-rapido-contador">{contador}</span>}</span>
+            <span><strong>{titulo}</strong><small>{detalle}</small></span><Icono nombre="chevron_right" />
+          </button>)}
+        </nav>
         {puede('aprobar') && pendientes.length > 0 && <button type="button" className="aviso-revision-movil" onClick={() => navegar('carga')}>
           <Icono nombre="pending_actions" /><span><strong>{plural(pendientes.length, 'documento')} por revisar</strong><small>Toca para abrir la bandeja de revisión</small></span><span aria-hidden="true">→</span>
         </button>}
         <section className="portada">
-          <div className="fila"><div><h2>Buscar un documento</h2></div>
+          <div className="fila"><div><h2><Icono nombre="manage_search" />Buscar un documento</h2><p className="suave portada-ayuda">Escribe una palabra, un nombre o un número. También puedes filtrar por año y tipo.</p></div>
             {puede('cargar') && <button type="button" onClick={() => { setRevision(null); navegar('carga'); }}><Icono nombre="upload_file" /> Cargar documentos</button>}
           </div>
           <form className="busqueda-portada busqueda-con-filtros" onSubmit={buscarDesdeInicio}>
-            <label className="busqueda-texto"><span>Qué documento buscas</span><input name="q" type="search" maxLength={200} placeholder="Persona, asunto o número de documento  ( / )" aria-keyshortcuts="/" /></label>
+            <label className="busqueda-texto"><span>Qué documento buscas</span><span className="campo-con-icono"><Icono nombre="search" /><input name="q" type="search" maxLength={200} placeholder="Persona, asunto o número de documento  ( / )" aria-keyshortcuts="/" /></span></label>
             <label className="busqueda-selector"><span>Año</span><select name="anio" defaultValue=""><option value="">Todos los años</option>{anios.map(anio => <option key={anio} value={anio}>{anio}</option>)}</select></label>
             <label className="busqueda-selector"><span>Tipo de documento</span><select name="tipo" defaultValue=""><option value="">Todos los tipos</option>{tipos.map(tipo => <option key={tipo} value={tipo}>{tipo}</option>)}</select></label>
             <button className="primario"><Icono nombre="search" /> Buscar</button>
           </form>
         </section>
         <section className="carpetas-inicio">
-          <div className="fila encabezado-seccion"><h2>Años con documentos</h2><button type="button" onClick={() => abrirCarpeta([])}>Ver todos los años <span aria-hidden="true">→</span></button></div>
-          <div className="carpetas-archivo">{!resumenArchivo.grupos.some(g => g.cantidad > 0) && <div className="vacio vacio-accion"><p>Tus documentos aparecerán aquí después de aprobarlos.</p>{puede('cargar') && <button type="button" className="primario" onClick={() => navegar('carga')}><Icono nombre="upload_file" /> Cargar los primeros documentos</button>}</div>}{anios.filter(anio => resumenArchivo.grupos.some(g => String(g.anio) === String(anio) && g.cantidad > 0)).map(anio => <button type="button" key={anio} onClick={() => abrirCarpeta([String(anio)])}>
+          <div className="fila encabezado-seccion"><h2><Icono nombre="calendar_month" />Años con documentos</h2><button type="button" onClick={() => abrirCarpeta([])}>Ver todos los años <span aria-hidden="true">→</span></button></div>
+          <div className="carpetas-archivo">{!resumenArchivo.grupos.some(g => g.cantidad > 0) && <div className="vacio vacio-accion"><p>Tus documentos aparecerán aquí después de aprobarlos.</p>{puede('cargar') && <button type="button" className="primario" onClick={() => navegar('carga')}><Icono nombre="upload_file" /> Cargar los primeros documentos</button>}</div>}{anios.filter(anio => resumenArchivo.grupos.some(g => String(g.anio) === String(anio) && g.cantidad > 0)).map((anio, i) => <button type="button" key={anio} className={'carpeta-anio tono-' + (i % 4)} onClick={() => abrirCarpeta([String(anio)])}>
             <span className="carpeta-icono"><Icono nombre="folder" /></span>
             <span className="carpeta-nombre"><strong>{anio}</strong><small>{plural(resumenArchivo.grupos.filter(g => String(g.anio) === String(anio)).reduce((n,g)=>n+g.cantidad,0), 'documento')}</small></span>
             <span className="carpeta-flecha" aria-hidden="true">↗</span>
@@ -1144,11 +1251,11 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
         </section>
         <div className="inicio-paneles">
           <section aria-labelledby="ultimos-registros">
-            <div className="encabezado-seccion"><h2 id="ultimos-registros">Últimos registros</h2></div>
+            <div className="encabezado-seccion"><h2 id="ultimos-registros"><Icono nombre="history" />Últimos registros</h2></div>
             <Registros docs={[...docs].sort((a,b) => String(b.aprobado || '').localeCompare(String(a.aprobado || ''))).slice(0, 4)} abrir={setVisor} carpeta={abrirCarpeta} />
           </section>
           <section aria-labelledby="revision-inicio">
-            <div className="encabezado-seccion"><h2 id="revision-inicio">Por revisar</h2></div>
+            <div className="encabezado-seccion"><h2 id="revision-inicio"><Icono nombre="pending_actions" />Por revisar{pendientes.length > 0 && <span className="menu-contador">{pendientes.length}</span>}</h2></div>
             {pendientes.length > 0 ? <ul className="cola-inicio">{pendientes.slice(0, 4).map(doc => <li key={doc.id}>
               <button type="button" onClick={() => { navegar('carga'); abrirDesdeCarga(doc); }}>
                 <Icono nombre="description" /><span>{doc.original}</span><span className="accion-revisar">Revisar →</span>
@@ -1172,8 +1279,8 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
               </select></label>)}
             <button type="button" onClick={limpiarBusqueda}>Limpiar búsqueda</button>
           </div>
-          <details className="filtros-busqueda">
-          <summary>Más filtros</summary>
+          <details className="filtros-busqueda" open={Boolean(filtros.numero || filtros.rol || filtros.mes || filtros.desde || filtros.hasta) || undefined}>
+          <summary>Más filtros{[filtros.numero, filtros.rol, filtros.mes || filtros.desde || filtros.hasta].filter(Boolean).length > 0 && <span className="contador-filtros">{[filtros.numero, filtros.rol, filtros.mes || filtros.desde || filtros.hasta].filter(Boolean).length}</span>}</summary>
           <div className="campos">
             <label>Número exacto<input type="search" maxLength={100} placeholder="Ej. 054 o 054-2024" value={filtros.numero} onChange={e => setFiltros({ ...filtros, numero: e.target.value })} /></label>
             <label>Relación con la persona<select value={filtros.rol} onChange={e => setFiltros({ ...filtros, rol: e.target.value })}>
@@ -1181,6 +1288,19 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
               <option value="destinatario">Destinatario</option><option value="mencion">Aparece en el texto</option>
             </select></label>
           </div>
+          <fieldset className="filtro-fechas">
+            <legend><Icono nombre="calendar_month" />Fecha del documento</legend>
+            <p className="suave">Elige un mes completo o un rango de días. Se busca por la fecha escrita en el documento.</p>
+            <div className="campos campos-fecha">
+              <label>Mes<input type="month" min={`${limitesFecha.anioMin}-01`} max={limitesFecha.mesMax} value={filtros.mes} onChange={e => setFiltros({ ...filtros, mes: e.target.value, desde: '', hasta: '' })} /></label>
+              <label>Desde el día<input type="date" min={`${limitesFecha.anioMin}-01-01`} max={filtros.hasta || limitesFecha.hoy} value={filtros.desde} onChange={e => setFiltros({ ...filtros, desde: e.target.value, mes: '' })} /></label>
+              <label>Hasta el día<input type="date" min={filtros.desde || `${limitesFecha.anioMin}-01-01`} max={limitesFecha.hoy} value={filtros.hasta} onChange={e => setFiltros({ ...filtros, hasta: e.target.value, mes: '' })} /></label>
+            </div>
+            {errorFechas ? <p className="error" role="alert">{errorFechas}</p>
+              : (filtros.mes || filtros.desde || filtros.hasta) && <p className="destino filtro-fecha-activo">
+                <span><Icono nombre="event" />{filtros.mes ? <>Documentos de <strong>{nombreMes(filtros.mes)}</strong></> : filtros.desde && filtros.hasta ? <>Del <strong>{fechaCorta(filtros.desde)}</strong> al <strong>{fechaCorta(filtros.hasta)}</strong></> : filtros.desde ? <>Desde el <strong>{fechaCorta(filtros.desde)}</strong></> : <>Hasta el <strong>{fechaCorta(filtros.hasta)}</strong></>}</span>
+                <button type="button" onClick={() => setFiltros({ ...filtros, mes: '', desde: '', hasta: '' })}>Quitar fecha</button></p>}
+          </fieldset>
           </details>
         </form>
         {buscando ? <p role="status">Buscando documentos…</p> :
@@ -1297,7 +1417,7 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
         </div>
       </>}
       {sesion && pantalla === 'avance' && <Avance api={api} user={user} />}
-      {sesion && pantalla === 'expedientes' && <Expedientes api={api} user={user} tipos={tipos} abrir={async id=>{try{setVisor(await api('/documentos/'+id));}catch(e){setError(e.message);}}} />}
+      {sesion && pantalla === 'expedientes' && <Expedientes api={api} user={user} tipos={tipos} anios={anios.filter(a => a <= anioActual)} abrir={async id=>{try{setVisor(await api('/documentos/'+id));}catch(e){setError(e.message);}}} />}
       {sesion && pantalla === 'gestion' && user.rol === 'admin' && <Gestion api={api} user={user} alRestaurar={recargar} />}
       {sesion && pantalla === 'asistente' && <AsistenteArchivo api={api} alAbrir={async(id,pagina)=>{try{const doc=await api('/documentos/'+id);setVisor({...doc,_paginaInicial:pagina});}catch(e){setError(e.message);}}}/>}
     </main>

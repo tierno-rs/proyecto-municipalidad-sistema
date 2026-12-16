@@ -245,6 +245,8 @@ class GestionTest(unittest.TestCase):
         # El periodo usa la fecha del documento: un rango sin documentos devuelve solo la cabecera.
         r=c.get('/api/operaciones/reporte?formato=csv&desde=1901-01-01&hasta=1901-12-31')
         self.assertEqual(r.status_code,200);self.assertEqual(len(r.content.decode('utf-8-sig').strip().splitlines()),1)
+        for anio in (1,1999,2101):
+            r=c.get(f'/api/operaciones/reporte?formato=csv&anio={anio}');self.assertEqual(r.status_code,422,anio)
         r=c.get('/api/operaciones/reporte?formato=pdf');self.assertEqual(r.status_code,200,r.text[:100]);self.assertTrue(r.content.startswith(b'%PDF-'))
         # Excel real (.xlsx): ZIP con XML bien formado y el encabezado en la primera fila.
         import zipfile
@@ -639,11 +641,57 @@ class GestionTest(unittest.TestCase):
             numeros.extend(d['ficha']['numero'] for d in r.json()['items'])
         self.assertEqual(numeros,['001','001-A','001-B','2','10'])
 
+    def test_06c_filtro_por_fecha_del_documento(self):
+        import hashlib
+        from repositorio_mysql import MySQL
+        repo=MySQL()
+        for numero,fecha in (('901','2097-03-05'),('902','2097-03-31'),('903','2097-04-01'),('904',None)):
+            contenido=pdf('fecha-'+numero);clave=hashlib.sha256(contenido).hexdigest()
+            ficha={'tipo':'Oficio','numero':numero,'anio':2097,'movimiento':'Recibido','asunto':'PRUEBA DE FECHA '+numero,**({'fecha':fecha} if fecha else {})}
+            repo.crear({'id':clave,'estado':'aprobado','original':numero+'.pdf','nombre':numero+'.pdf','origen':numero+'.pdf','ficha':ficha,
+                'paginas':[],'evidencia':{},'avisos':[],'creado_por':self.cuentas['admin'],'creado':sistema.ahora(),'aprobado':sistema.ahora(),'carpeta':['2097','Oficio','Recibidos']},contenido)
+        c=self.clientes['admin']
+        # Un mes completo (marzo), con y sin texto de búsqueda: el 904 no tiene fecha y no entra.
+        for extra in ('','&q=PRUEBA+DE+FECHA'):
+            r=c.get('/api/documentos?pagina=1&limite=10&anio=2097&desde=2097-03-01&hasta=2097-03-31'+extra)
+            self.assertEqual(r.status_code,200,r.text)
+            self.assertEqual(sorted(d['ficha']['numero'] for d in r.json()['items']),['901','902'],extra)
+        r=c.get('/api/documentos?pagina=1&limite=10&anio=2097&desde=2097-03-31')
+        self.assertEqual(sorted(d['ficha']['numero'] for d in r.json()['items']),['902','903'])
+        r=c.get('/api/documentos?pagina=1&limite=10&anio=2097&hasta=2097-03-05')
+        self.assertEqual([d['ficha']['numero'] for d in r.json()['items']],['901'])
+        r=c.get('/api/documentos?pagina=1&limite=10&desde=2097-04-02&hasta=2097-03-01')
+        self.assertEqual(r.status_code,422)
+        self.assertIn('posterior',r.json()['detail'])
+        self.assertEqual(c.get('/api/documentos?pagina=1&desde=no-es-fecha').status_code,422)
+
     def test_07_no_sobrescribir_otra_revision(self):
         doc=self.cargar('versiones'); vieja=copy.deepcopy(doc)
         self.assertTrue(sistema.repo.guardar_pendiente(doc,self.cuentas['admin']))
         self.assertFalse(sistema.repo.guardar_pendiente(vieja,self.cuentas['admin']))
         self.assertEqual(sincronizar_existentes(sistema.repo),0)
+
+    def test_08b_carta_370_fecha_bajo_sello_y_destinatario(self):
+        from lectura import fecha_suelta, extraer_intervinientes
+        # Lecturas reales de «Tamburco, 10 de octubre del 2025» a través del sello RECIBIDO.
+        for lectura in ('Tambutcel0 dé octubre del 2025','TamburcoiH0 de.ostbre del 2005','Tambútco +0 dé oćuibre del:2025-'):
+            self.assertEqual(fecha_suelta(lectura,2025),'2025-10-10',lectura)
+        # Lecturas ilegibles no inventan fecha.
+        for lectura in ('Tamburcoi0 de oo el20os','Tambutcoid0 de osbre del 20257','Tamburc Ho de pobre del:2025-','Tambutte 0 desostbre del: 2095-'):
+            self.assertIsNone(fecha_suelta(lectura,2025),lectura)
+        self.assertIsNone(fecha_suelta('TamburcoiH0 de.ostbre',None))
+        self.assertEqual(fecha_suelta('Tamburco, 29 de Octubre del 2024',2024),'2024-10-29')
+        # La mancha «a. 4 / EME (NA» del sello no es la etiqueta «A:» ni una persona.
+        texto=('CARTA N?370- 2025-MDT-GM. Ema 6 Ma\na. 4\nEME (NA\ni\nla =\nSEÑOR(A):\nCPC. EVELIA MORA SIERRA\n'
+               'JEFE DE LA DIRECCIÓN DE PLANEAMIENTO Y PRESUPUESTO\nPresente.-\nASUNTO : REMITIR CERTIFICACIÓN DE CRÉDITO PRESUPUESTAL')
+        ficha,evidencia={},{}
+        extraer_intervinientes(texto,ficha,evidencia)
+        self.assertEqual(ficha['destinatario'],'CPC. EVELIA MORA SIERRA · JEFE DE LA DIRECCIÓN DE PLANEAMIENTO Y PRESUPUESTO')
+        for texto,esperado in (('A : CPC. JUAN PEREZ QUISPE\nGERENTE MUNICIPAL\nASUNTO: X','CPC. JUAN PEREZ QUISPE · GERENTE MUNICIPAL'),
+                               ('A. ING. JUAN PEREZ QUISPE\nASUNTO: X','ING. JUAN PEREZ QUISPE'),('PARA: ALCALDE\nASUNTO: X','ALCALDE')):
+            ficha,evidencia={},{}
+            extraer_intervinientes(texto,ficha,evidencia)
+            self.assertEqual(ficha.get('destinatario'),esperado,texto)
 
     def test_08_cabecera_y_anexos(self):
         principal='CARTA N° 031-2024-G.M-MDT\nSEÑORA:\nCPC. EVELIA MORA SIERRA\nASUNTO: REMITIR CERTIFICACIÓN DE CRÉDITO PRESUPUESTAL\nREF.: INFORME N° 007-2024-MDT/SG\nAtentamente'
@@ -1350,6 +1398,56 @@ class GestionTest(unittest.TestCase):
             self.assertEqual(fecha_suelta(linea,2024),esperada,linea)
         for linea in ('Tamburgp=29 desscridase del2o91__','Tamburse_21 4 RAR','Tamburco; 92-de-Mayo-del-2024'):
             self.assertIsNone(fecha_suelta(linea,2024),linea)
+
+    def test_38c_certificado_con_numero_suelto_y_pdf_escaneado(self):
+        # Certificados 2025 cargados como «Scan2026….pdf»: sin código «N° 061-2025-…»; el tipo es el título
+        # y el número el «N*061» impreso junto a él. Los «N°» del cuerpo (DNI, informe citado) no cuentan.
+        from lectura import completar_desde_archivo, sugerir
+        pagina=('N*061\n\nCERTIFICADO DOMICILIARIO\n\nGERENCIA MUNICIPAL DE LA MUNICIPALIDAD DISTRITAL\n'
+                'DE TAMBURCO QUE SUSCRIBE CERTIFICA QUE:\n\nLA SRA. ADELA FLORES ARRENDO IDENTIFICADA CON DNI\n'
+                'N*42159031, Y EL SR. JORGE GONZALES FRANCO IDENTIFICADO CON\nDNI N*42354821, SE CONSTATÓ QUE LOS '
+                'MENCIONADOS RECURRENTES\nTIENEN SU DOMICILIO EN LA AV. GARCILAZO DE LA VEGA S/N\n'
+                'INFORME —N*041-2025-HAH/PM-MDT, POLICÍA MUNICIPAL\n\nTAMBURCO, 30 DE DICIEMBRE DEL 2025\n')
+        def leer(texto):
+            ficha,evidencia=sugerir([texto])
+            return completar_desde_archivo(ficha,evidencia,'Scan20261202090409.pdf','CERTIFICADO DOMICILIARIO/Scan20261202090409.pdf',[texto])
+        ficha,_=leer(pagina)
+        self.assertEqual((ficha.get('tipo'),ficha.get('numero'),ficha.get('anio')),('Certificado domiciliario','061',2025))
+        self.assertIn('ADELA FLORES ARRENDO',ficha.get('destinatario',''))
+        self.assertEqual(leer(pagina.replace('N*061','N*0S0'))[0].get('numero'),'050')   # S leída en vez de 5
+        self.assertEqual(leer(pagina.replace('N*061','N” 009'))[0].get('numero'),'009')
+        # Sin el «N°» junto al título: el número queda vacío (no se toma el del DNI ni el del informe).
+        self.assertIsNone(leer(pagina.replace('N*061\n',''))[0].get('numero'))
+        # Título ilegible por un sello: la fórmula del certificado identifica el tipo.
+        ficha,evidencia=leer(pagina.replace('CERTIFICADO DOMICILIARIO\n','A A A O ere\n'))
+        self.assertEqual(ficha.get('tipo'),'Certificado domiciliario')
+        self.assertTrue(evidencia['tipo'].get('requiere_revision'))
+        # Lo expide la Gerencia: siempre emitido, aunque falte la firma legible.
+        self.assertEqual(leer(pagina)[0].get('movimiento'),'Emitido')
+        # «N? 0083» con el PDF «CERTIFICADO Nª 08.pdf»: vale el número del nombre, marcado para verificar.
+        texto=pagina.replace('N*061','N? 0083')
+        ficha,evidencia=sugerir([texto])
+        ficha,evidencia=completar_desde_archivo(ficha,evidencia,'CERTIFICADO Nª 08.pdf','CERTIFICADOS DOMICILIARIOS/CERTIFICADO Nª 08.pdf',[texto])
+        self.assertEqual(ficha.get('numero'),'008')
+        self.assertTrue(evidencia['numero'].get('requiere_revision'))
+        # La segunda línea del lema no es el título del documento.
+        from titulos import LEMA
+        self.assertTrue(LEMA.search('de la Economía Peruana”'))
+        self.assertFalse(LEMA.search('DE LA ECONOMIA Y FINANZAS INFORME'))
+
+    def test_38b_mes_con_letra_borrada_por_el_sello(self):
+        # Carta 095-2025: el sello borró la «r» de «Marzo». «mazo» está a un error de «marzo» y de «mayo»,
+        # pero solo «marzo» contiene todas sus letras en orden. Si ambos las contienen, no se adivina.
+        from lectura import DIA_DE_MES, fecha_suelta, mes_ocr, normalizar
+        self.assertEqual(mes_ocr('mazo'),3)
+        self.assertEqual(mes_ocr('mayo'),5)
+        self.assertEqual(mes_ocr('mrzo'),3)
+        self.assertIsNone(mes_ocr('juio'))   # junio o julio
+        self.assertIsNone(mes_ocr('manos'))
+        self.assertEqual(fecha_suelta('Tamburco, 27 de Mazo del Ao',2025),'2025-03-27')
+        # La línea se ubica por «día de mes» aunque el sello tape «Tamburco».
+        self.assertEqual(DIA_DE_MES.search(normalizar('O, 27 de Marzo del 20455'))[1],'27')
+        self.assertIsNone(DIA_DE_MES.search(normalizar('27 MAR 2025')))   # fecha del sello: no es la línea
 
     @unittest.skipUnless(tesseract_ejecutable() and Path('C:/Windows/Fonts/arialbd.ttf').is_file(), 'Requiere Tesseract y Arial')
     def test_37_fecha_del_sello_de_recepcion(self):

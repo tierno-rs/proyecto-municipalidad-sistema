@@ -23,6 +23,15 @@ class PDFNoEncontrado(FileNotFoundError):
     """La ficha existe pero su PDF original no está en la carpeta de datos."""
 
 
+def filtrar_fecha(filtros, valores, desde=None, hasta=None):
+    """Filtra por la fecha del documento (la de la ficha, AAAA-MM-DD). Sin fecha no entra en el rango."""
+    columna = "JSON_UNQUOTE(JSON_EXTRACT(datos,'$.ficha.fecha'))"
+    if desde:
+        filtros.append(columna + '>=%s'); valores.append(desde.isoformat())
+    if hasta:
+        filtros.append(columna + '<=%s'); valores.append(hasta.isoformat())
+
+
 class MySQL:
     def __init__(self):
         self._preparado = os.getenv('ARCHIVO_INICIALIZAR', '1') != '1'
@@ -84,7 +93,7 @@ class MySQL:
             row = sql.fetchone()
         return json.loads(row['datos']) if row else None
 
-    def listar(self, estado, incluir_texto, anio=None, tipo='', movimiento='', texto=None, codigos=()):
+    def listar(self, estado, incluir_texto, anio=None, tipo='', movimiento='', texto=None, codigos=(), desde=None, hasta=None):
         """Recorre documentos de un estado.
 
         texto: expresión FULLTEXT en modo booleano; codigos: números normalizados
@@ -99,6 +108,7 @@ class MySQL:
                 if valor:
                     filtros.append(campo + '=%s')
                     valores.append(valor)
+            filtrar_fecha(filtros, valores, desde, hasta)
             for numero in codigos:
                 filtros.append("COALESCE(NULLIF(TRIM(LEADING '0' FROM numero),''),'0')=%s")
                 valores.append(numero)
@@ -120,11 +130,12 @@ class MySQL:
                     doc['_sin_indice'] = bool(fila['sin_indice'])
                 yield doc
 
-    def paginar(self, estado, pagina, limite, anio=None, tipo='', movimiento='', propietario=None):
+    def paginar(self, estado, pagina, limite, anio=None, tipo='', movimiento='', propietario=None, desde=None, hasta=None):
         filtros, valores = ['estado=%s'], [estado]
         for campo, valor in (('anio',anio),('tipo',tipo),('movimiento',movimiento)):
             if valor:
                 filtros.append(campo+'=%s');valores.append(valor)
+        filtrar_fecha(filtros, valores, desde, hasta)
         if propietario:
             filtros.append("JSON_UNQUOTE(JSON_EXTRACT(datos,'$.creado_por'))=%s");valores.append(propietario)
         donde=' AND '.join(filtros)

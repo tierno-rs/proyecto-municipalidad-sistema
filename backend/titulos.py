@@ -6,7 +6,8 @@ import re
 from statistics import median
 
 
-LEMA = re.compile(r'^\W*(?:A[ñn]o\s+del?\b|Gesti[oó]n\s+20|C[uao]n[ae]\s+de\s+la\b|.*(?:Micaela|Bastidas|Hero[ií]na)|MUNICIPALIDAD\s+(?:DISTRITAL|PROVINCIAL)\s+DE\s+\w+\W*$)', re.I)
+# La segunda línea del lema («de la Economía Peruana”», «y Consolidación…») tampoco es el título.
+LEMA = re.compile(r'^\W*(?:A[ñn]o\s+del?\b|de\s+la\s+(?:Econom[ií]a\s+Peruana|Recuperaci[oó]n\s+y)\b|y\s+Consolidaci[oó]n\b|Gesti[oó]n\s+20|C[uao]n[ae]\s+de\s+la\b|.*(?:Micaela|Bastidas|Hero[ií]na)|MUNICIPALIDAD\s+(?:DISTRITAL|PROVINCIAL)\s+DE\s+\w+\W*$)', re.I)
 
 
 def elegir_titulo(lineas, alto):

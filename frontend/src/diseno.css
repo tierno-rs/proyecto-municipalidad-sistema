@@ -176,3 +176,19 @@ button, .boton-reporte, .panel, .registro-documento { transition: background-col
 .modal-clave .acciones { display: flex; justify-content: flex-end; gap: 8px; }
 @media (max-width: 880px) { .menu-pie .cambiar-clave { color: #fff; } }
 button.enlace { background: none; border: 0; padding: 0; min-height: 0; color: var(--verde); font-weight: 600; text-decoration: underline; cursor: pointer; box-shadow: none; }
+
+/* ══ Inicio: saludo y accesos rápidos ═════════════════════════════════ */
+.saludo-fecha { display:inline-flex; align-items:center; gap:.35rem; margin:0 0 .35rem; font-size:.8rem; font-weight:600; color:var(--verde); }
+.saludo-fecha .material-symbols-outlined { font-size:16px; }
+.accesos-rapidos { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:.75rem; margin:0 0 1.2rem; }
+.acceso-rapido { display:flex; align-items:center; gap:.8rem; text-align:left; padding:.9rem 1rem; border:1px solid var(--linea); border-radius:var(--radio); background:#fff; box-shadow:var(--sombra-suave); font-weight:400; transition:transform var(--transicion), box-shadow var(--transicion), border-color var(--transicion); }
+.acceso-rapido:hover { transform:translateY(-2px); box-shadow:var(--sombra-elevada); border-color:#b8dbc9; }
+.acceso-rapido:focus-visible { outline:2px solid var(--verde); outline-offset:2px; }
+.acceso-rapido-icono { position:relative; display:grid; place-items:center; width:44px; height:44px; flex-shrink:0; border-radius:12px; background:linear-gradient(140deg,#e3f3ea,#eef6f1); color:var(--verde); }
+.acceso-rapido-contador { position:absolute; top:-6px; right:-6px; min-width:20px; height:20px; padding:0 5px; display:grid; place-items:center; border-radius:999px; background:#d9822b; color:#fff; font-size:.7rem; font-weight:700; border:2px solid #fff; }
+.acceso-rapido > span:nth-child(2) { flex:1; min-width:0; }
+.acceso-rapido strong { display:block; font-size:.93rem; color:var(--texto); }
+.acceso-rapido small { display:block; margin-top:.1rem; font-size:.78rem; line-height:1.35; color:var(--suave); }
+.acceso-rapido > .material-symbols-outlined:last-child { color:#9fb3ac; transition:transform var(--transicion), color var(--transicion); }
+.acceso-rapido:hover > .material-symbols-outlined:last-child { color:var(--verde); transform:translateX(2px); }
+@media (prefers-reduced-motion:reduce) { .acceso-rapido:hover { transform:none; } }
