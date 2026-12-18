@@ -1245,7 +1245,9 @@ TITULOS_SIN_CODIGO = (
 # Tipos que la lectura propone fuera de lectura.TIPOS: la API los registra en el catálogo para que la ficha
 # se pueda aprobar sin que el revisor tenga que crearlos a mano.
 TIPOS_RECONOCIDOS = frozenset({*TIPOS_CALIFICADOS, *(tipo for _, tipo in TITULOS_SIN_CODIGO), *TITULOS_CON_NUMERO_SUELTO, 'Correo electrónico',
-                               'Pedido de servicio', 'Pedido de compra', 'Orden de servicio', 'Orden de compra'})
+                               'Pedido de servicio', 'Pedido de compra', 'Orden de servicio', 'Orden de compra',
+                               'Conformidad de servicio', 'Conformidad de compra',
+                               'Solicitud de modificación del cuadro multianual de necesidades'})
 
 
 def _titulo_documento(paginas, original):
@@ -1502,6 +1504,102 @@ def completar_solicitud(ficha, evidencia, paginas):
         evidencia['fecha'] = {'no_identificado': True, 'linea': 'La única fecha leída es una citada en el texto; la solicitud no tiene fecha legible propia.'}
 
 
+# «CONFORMIDAD DE SERVICIOS N° 023-2025-MDT/GM», «CONFORMIDAD DE COMPRA N? 004-20235-MDT/6M»: las emite la
+# Gerencia Municipal. El OCR suele dañar el año («20025», «20Z5») y las siglas («MOT/GM», «MDT/6M»).
+CONFORMIDAD = re.compile(r'^\W*CONFORMIDAD\s+DE\s+(SERVICIOS?|COMPRAS?)\s+N(?:RO)?\W{0,4}\s*([0-9OoIlSZ]{1,4})\s*[-–]\s*'
+                         r'([0-9OoIlSZ]{4,5})\s*[-–]\s*([A-Z0-9][A-Z0-9/.\- ]{1,14})', re.I | re.M)
+
+
+def conciliar_anio_y_fecha(ficha, evidencia):
+    """Año del código y año de la fecha: «Tamburco, 28 de mayo del 2075» con «…-2025-MDT/GM» es un 2 leído como 7.
+    Una fecha futura toma el año del código; si ambos son posibles y distintos («2023» y «2025», el 3 y el 5
+    se confunden) se conservan y se piden revisar."""
+    fecha, anio = str(ficha.get('fecha') or ''), ficha.get('anio')
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', fecha) or not anio:
+        return
+    del_texto = int(fecha[:4])
+    if del_texto == anio:
+        return
+    # Solo una fecha futura es imposible; una antigua («2002») puede ser la real y se deja para revisar.
+    if del_texto > date.today().year:
+        try:
+            ficha['fecha'] = date(anio, int(fecha[5:7]), int(fecha[8:10])).isoformat()
+        except ValueError:
+            return
+        evidencia['fecha'] = {**evidencia.get('fecha', {}), 'requiere_revision': True,
+                              'origen': f"{evidencia.get('fecha', {}).get('origen', 'Fecha del documento')} (año «{del_texto}» imposible: se usa {anio}, el del código)"}
+    else:
+        for campo in ('anio', 'fecha'):
+            evidencia[campo] = {**evidencia.get(campo, {}), 'requiere_revision': True, 'conflicto_anio': [anio, del_texto]}
+
+
+def completar_conformidad(ficha, evidencia, paginas):
+    if not paginas or ficha.get('tipo') not in (None, '', 'Carta', 'Acta', 'Otro', 'Informe'):
+        return
+    texto = paginas[0][:2500]
+    if not (m := CONFORMIDAD.search(texto)):
+        return
+    leido = f"{ficha.get('tipo') or 'sin tipo'}{' ' + ficha['numero'] if ficha.get('numero') else ''}"
+    clase = 'servicio' if m[1].upper().startswith('SERV') else 'compra'
+    linea = ' '.join(m[0].split())
+    ficha['tipo'] = 'Conformidad de ' + clase
+    evidencia['tipo'] = {'pagina': 1, 'linea': linea, 'origen': f'Título del documento (se había leído «{leido}»)'}
+    ficha['numero'] = str(int(m[2].lower().translate(DIGITOS_OCR))).zfill(3)
+    evidencia['numero'] = {'pagina': 1, 'linea': linea, 'origen': 'Número de la conformidad'}
+    anio = m[3].lower().translate(DIGITOS_OCR)
+    if len(anio) == 4 and anio.isdigit() and anio_minimo_archivo() <= int(anio) <= date.today().year + 1:
+        ficha['anio'] = int(anio)
+        evidencia['anio'] = {'pagina': 1, 'linea': linea, 'origen': 'Año del código de la conformidad'}
+    else:
+        # «20025» o «20235»: el año sale de la fecha («Tamburco, 28 de octubre del 2025»).
+        ficha.pop('anio', None); evidencia.pop('anio', None)
+        evidencia['numero']['requiere_revision'] = True
+        evidencia['numero']['origen'] += f' (año ilegible «{m[3]}»: se toma de la fecha)'
+    siglas = re.sub(r'\s+', '', m[4]).upper().rstrip('.-/')
+    # «MDT/GMRECIBIDO», «MDT/EMTA», «MOT/6M»: las conformidades son de la Gerencia (MDT/GM); el OCR pega la
+    # palabra siguiente del sello y confunde la G con E, B, C o 6.
+    if (gm := re.match(r'^M[O0D]T([/.-])[GEBC6][MN]', siglas)):
+        arreglado = 'MDT' + gm[1].replace('.', '/') + 'GM'
+    else:
+        arreglado = siglas
+    ficha['siglas'] = arreglado
+    evidencia['siglas'] = {'pagina': 1, 'linea': linea, 'origen': 'Siglas de la conformidad'}
+    if arreglado not in ('MDT/GM', 'MDT-GM'):
+        evidencia['siglas']['requiere_revision'] = True
+    if arreglado != siglas:
+        evidencia['siglas']['origen'] += f' (el OCR leyó «{siglas}»)'
+    ficha['movimiento'] = 'Emitido'
+    evidencia['movimiento'] = {'pagina': 1, 'linea': linea, 'origen': 'La conformidad la emite la Gerencia Municipal'}
+    ficha['remitente'] = TAMBURCO_GM
+    evidencia['remitente'] = {'pagina': 1, 'linea': linea, 'origen': 'Siglas MDT/GM'}
+
+
+# «SOLICITUD DE MODIFICACIÓN DEL CUADRO MULTIANUAL DE NECESIDADES N° 0000000799» impresa desde el SIGA
+# (sin el prefijo «ANEXO N° 05:», que ya lee completar_orden_siga). La fecha va arriba: «Fecha: 29/08/2025».
+SOLICITUD_CMN = re.compile(r'SOLICITUD\s+DE\s+MODIFICACI[OÓ]N\s+DEL\s+CUADRO\s+MULTIANUAL\s+DE\s+NECESIDADES\s+N\W{0,4}\s*(\d{3,12})', re.I)
+
+
+def completar_solicitud_cmn(ficha, evidencia, paginas):
+    if not paginas or ficha.get('tipo') not in (None, '', 'Carta', 'Acta', 'Otro', 'Solicitud'):
+        return
+    texto = paginas[0][:1500]
+    if not (m := SOLICITUD_CMN.search(texto)):
+        return
+    ficha['tipo'] = 'Solicitud de modificación del cuadro multianual de necesidades'
+    evidencia['tipo'] = {'pagina': 1, 'linea': ' '.join(m[0].split()), 'origen': 'Título del formato del SIGA'}
+    ficha['numero'] = str(int(m[1])).zfill(4)
+    evidencia['numero'] = {'pagina': 1, 'linea': ' '.join(m[0].split()), 'origen': 'Número impreso de la solicitud'}
+    ficha.pop('siglas', None); evidencia.pop('siglas', None)
+    if (fecha := re.search(r'Fecha\s*[:;]\s*(\d{1,2})/(\d{1,2})/((?:19|20)\d{2})', texto)):
+        try:
+            ficha['fecha'] = date(int(fecha[3]), int(fecha[2]), int(fecha[1])).isoformat()
+            evidencia['fecha'] = {'pagina': 1, 'linea': fecha[0], 'origen': 'Fecha de impresión del SIGA'}
+            ficha['anio'] = int(fecha[3])
+            evidencia['anio'] = {'pagina': 1, 'linea': fecha[0], 'origen': 'Año de la fecha del SIGA'}
+        except ValueError:
+            pass
+
+
 def completar_desde_archivo(ficha, evidencia, original, origen, paginas=(), permitir_contexto=False):
     sugerencia, _ = sugerir([Path(original).stem])
     if not sugerencia.get('tipo') and (desde_carpeta := tipo_desde_carpeta(original, origen)):
@@ -1628,10 +1726,14 @@ def completar_desde_archivo(ficha, evidencia, original, origen, paginas=(), perm
                      r'(ORDEN\s+DE\s+(?:SERVICIO|COMPRA))(?:\s*-\s*GU[IÍ]A\s+DE\s+INTERNAMIENTO)?\s+N(?:[°º*?oO92]|\W|$)', paginas[0][:800], re.I | re.M))):
         ficha['tipo'] = ' '.join(clase[1].split()).capitalize()
         evidencia['tipo'] = {'pagina': 1, 'linea': clase[0].strip(), 'origen': 'Título del formato del SIGA'}
+    completar_conformidad(ficha, evidencia, paginas)
+    completar_solicitud_cmn(ficha, evidencia, paginas)
     completar_por_titulo(ficha, evidencia, original, paginas)
     completar_solicitud(ficha, evidencia, paginas)
     fecha_de_contenido(ficha, evidencia, paginas)
     documento_no_emitido(ficha, evidencia, paginas)
+    if str(ficha.get('tipo') or '').startswith('Conformidad de'):
+        conciliar_anio_y_fecha(ficha, evidencia)
     # Documentos sin año en el código (certificados, pedidos del SIGA): el año es el de su fecha.
     fecha_texto = str(ficha.get('fecha') or '')
     if not ficha.get('anio') and re.fullmatch(r'\d{4}-\d{2}-\d{2}', fecha_texto) \

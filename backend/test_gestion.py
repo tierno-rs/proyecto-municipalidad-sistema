@@ -100,38 +100,6 @@ class GestionTest(unittest.TestCase):
         self.assertTrue(any(e['accion']=='editar_usuario' and e['entidad_id']==uid for e in eventos))
         self.assertNotIn('ClaveDePrueba123',str(eventos))
 
-    def test_01b_avance_y_metas(self):
-        from avance import fecha, LIMA
-        self.assertIsNone(fecha(None))
-        self.assertIsNone(fecha('no es fecha'))
-        self.assertEqual(fecha('2026-12-01T01:00:00Z').strftime('%Y-%m'), '2026-11')
-        for rol in ('consulta','registro','revisor'):
-            self.assertEqual(self.clientes[rol].put('/api/avance/meta',json={'mes':'2026-11','objetivo':100}).status_code,403)
-        self.assertEqual(self.clientes['admin'].put('/api/avance/meta',json={'mes':'2026-11','objetivo':100}).status_code,200)
-        self.assertEqual(self.clientes['admin'].put('/api/avance/meta',json={'mes':'2026-11','objetivo':120}).status_code,200)
-        self.assertEqual(self.clientes['admin'].put('/api/avance/meta',json={'mes':'2026-13','objetivo':0}).status_code,422)
-        r = self.clientes['admin'].get('/api/avance')
-        self.assertEqual(r.status_code,200,r.text)
-        self.assertEqual(len(r.json()['meses']),6)
-        self.assertEqual(r.json()['metas'][0]['objetivo'],120)
-        self.assertEqual(self.clientes['consulta'].get('/api/avance').json()['alcance'],'personal')
-        self.assertEqual(self.clientes['consulta'].get('/api/gestion/usuarios').status_code,403)
-        r = self.clientes['admin'].patch('/api/gestion/usuarios/'+self.cuentas['admin'],json={'rol':'consulta','activo':False})
-        self.assertEqual(r.status_code,409)
-        for debil in ('12345678','1234567890','soloLetrasLargas','Tamburco2026'):
-            r = self.clientes['admin'].post('/api/gestion/usuarios',json={'nombre':'Usuario Pendiente','correo':'nuevo@prueba.local','clave':debil})
-            self.assertEqual(r.status_code,422,debil)
-        r = self.clientes['admin'].post('/api/gestion/usuarios',json={'nombre':'Usuario Pendiente','correo':'nuevo@prueba.local','clave':'ClaveDePrueba123'})
-        self.assertEqual(r.status_code,201,r.text)
-        nuevo = next(u for u in self.clientes['admin'].get('/api/gestion/usuarios').json() if u['correo']=='nuevo@prueba.local')
-        r = self.clientes['admin'].patch('/api/gestion/usuarios/'+nuevo['id'],json={'rol':'registro','activo':True})
-        self.assertEqual(r.status_code,200,r.text)
-        r = self.clientes['admin'].post('/api/gestion/usuarios/'+nuevo['id']+'/clave',json={'clave':'ClaveNueva123'})
-        self.assertEqual(r.status_code,200,r.text)
-        with TestClient(sistema.app, headers=ORIGEN) as c:
-            self.assertEqual(c.post('/api/auth/ingresar',json={'correo':nuevo['correo'],'clave':'ClaveDePrueba123'}).status_code,401)
-            self.assertEqual(c.post('/api/auth/ingresar',json={'correo':nuevo['correo'],'clave':'ClaveNueva123'}).status_code,200)
-
     def test_02_aprobacion_excepcion_historial_y_concurrencia(self):
         doc = self.cargar('excepcion')
         self.assertEqual(doc['estado'],'pendiente')
@@ -216,53 +184,6 @@ class GestionTest(unittest.TestCase):
         with conexion() as sql:
             sql.execute("SELECT numero,JSON_UNQUOTE(JSON_EXTRACT(datos,'$.ficha.ubicacion_fisica')) u FROM documentos WHERE anio=2024 AND numero IN ('701','702','703') ORDER BY numero")
             self.assertEqual([(f['numero'],f['u']) for f in sql.fetchall()],[('701','Estante 3'),('702','Estante 3'),('703','Estante 3')])
-
-    def test_03d_expedientes_plazos_reportes(self):
-        c=self.clientes['admin']
-        datos={'codigo':'EXP-TEST-001','titulo':'Prueba de expediente','descripcion':'Trámite de mantenimiento','responsable_id':self.cuentas['registro'],'vence':'2020-01-01'}
-        self.assertEqual(self.clientes['consulta'].post('/api/operaciones/expedientes',json=datos).status_code,403)
-        self.assertEqual(c.post('/api/operaciones/expedientes',json={**datos,'responsable_id':''}).status_code,422)
-        r=c.post('/api/operaciones/expedientes',json=datos)
-        self.assertEqual(r.status_code,201,r.text);eid=r.json()['id']
-        self.assertEqual(c.post('/api/operaciones/expedientes',json=datos).status_code,409)
-        doc=self.cargar('expediente');self.assertEqual(self.aprobar(doc,numero='889').status_code,200)
-        ruta=f'/api/operaciones/expedientes/{eid}'
-        self.assertEqual(c.post(ruta+'/documentos/'+doc['id']).status_code,200)
-        self.assertEqual(len(self.clientes['consulta'].get(ruta+'/documentos').json()),1)
-        self.assertTrue(any(a['id']==eid and a['dias']<0 for a in c.get('/api/operaciones/alertas').json()['items']))
-        self.assertEqual(c.put(ruta,json={**datos,'version':1,'estado':'concluido'}).status_code,422)
-        self.assertEqual(c.put(ruta,json={**datos,'version':1,'estado':'concluido','motivo_cierre':'Se realizó el mantenimiento y se entregó la respuesta.'}).status_code,200)
-        historial=self.clientes['consulta'].get(ruta+'/historial')
-        self.assertEqual(historial.status_code,200)
-        self.assertTrue(any(h['detalle'].get('nuevo',{}).get('motivo_cierre') for h in historial.json()))
-        self.assertEqual(c.put(ruta,json={**datos,'version':1,'estado':'pendiente'}).status_code,409)
-        self.assertFalse(any(a['id']==eid for a in c.get('/api/operaciones/alertas').json()['items']))
-        self.assertEqual(c.delete(ruta+'/documentos/'+doc['id']).status_code,200)
-        self.assertEqual(c.get('/api/operaciones/reporte?formato=csv').status_code,200)
-        cabecera=c.get('/api/operaciones/reporte?formato=csv').content.decode('utf-8-sig').splitlines()[0]
-        for columna in ('Fecha','Remitente','Destinatario','Ubicación física','Folios'):
-            self.assertIn(columna,cabecera)
-        # El periodo usa la fecha del documento: un rango sin documentos devuelve solo la cabecera.
-        r=c.get('/api/operaciones/reporte?formato=csv&desde=1901-01-01&hasta=1901-12-31')
-        self.assertEqual(r.status_code,200);self.assertEqual(len(r.content.decode('utf-8-sig').strip().splitlines()),1)
-        for anio in (1,1999,2101):
-            r=c.get(f'/api/operaciones/reporte?formato=csv&anio={anio}');self.assertEqual(r.status_code,422,anio)
-        r=c.get('/api/operaciones/reporte?formato=pdf');self.assertEqual(r.status_code,200,r.text[:100]);self.assertTrue(r.content.startswith(b'%PDF-'))
-        # Excel real (.xlsx): ZIP con XML bien formado y el encabezado en la primera fila.
-        import zipfile
-        from xml.etree import ElementTree
-        for clase in ('documentos','expedientes'):
-            r=c.get(f'/api/operaciones/reporte?formato=xlsx&clase={clase}');self.assertEqual(r.status_code,200,r.text[:100])
-            with zipfile.ZipFile(io.BytesIO(r.content)) as z:
-                partes={n:ElementTree.fromstring(z.read(n)) for n in z.namelist()}
-            self.assertIn('xl/worksheets/sheet1.xml',partes)
-            self.assertIn('Tipo' if clase=='documentos' else 'Código',ElementTree.tostring(partes['xl/worksheets/sheet1.xml'],encoding='unicode'))
-        self.assertEqual(self.clientes['consulta'].get('/api/operaciones/reporte').status_code,403)
-        self.assertEqual(c.get('/api/operaciones/reporte?clase=expedientes&formato=csv&estado=concluido').status_code,200)
-        self.assertEqual(c.get('/api/operaciones/reporte?desde=2026-12-01&hasta=2026-01-01').status_code,422)
-        resumen=c.get('/api/resumen').json()
-        self.assertLessEqual(len(resumen['recientes']),4)
-        self.assertEqual(sum(g['cantidad'] for g in resumen['grupos']),resumen['aprobados'])
 
     def test_03e_arranque_y_reconexion(self):
         from pymysql import OperationalError
@@ -1084,6 +1005,34 @@ class GestionTest(unittest.TestCase):
                                                    'CARTA N° 488-2024-G.M-MDT.pdf', 'CARTA N° 488-2024-G.M-MDT.pdf')
         self.assertEqual(ficha['numero'], '488')
 
+    def test_32e_conformidades_y_solicitud_cmn(self):
+        from lectura import completar_desde_archivo as completar, sugerir
+        def completar_desde_archivo(base, evidencia, original, origen, paginas):
+            ficha, ev = sugerir(paginas)  # mismo recorrido que la carga: sugerir y luego completar
+            return completar({**base, **ficha}, ev, original, origen, paginas)
+        lema='"Año de la Recuperación y Consolidación\nde la Economía Peruana"\n'
+        # Conformidad leída antes como «Carta» sin número; siglas con la palabra del sello pegada.
+        texto=lema+'Tamburco, 12 de Marzo del 2025.\nCONFORMIDAD DE SERVICIOS N? 023-2025-MDT/GMRECIBIDO\nPARA : LIC. ADM. ROGER ARCOS BAUTISTA\n'
+        ficha,ev=completar_desde_archivo({'tipo':'Carta'},{},'Scan1.pdf','CONFORMIDAD/Scan1.pdf',[texto])
+        self.assertEqual((ficha['tipo'],ficha['numero'],ficha['anio'],ficha['siglas'],ficha['fecha'],ficha['movimiento']),
+                         ('Conformidad de servicio','023',2025,'MDT/GM','2025-03-12','Emitido'))
+        # Año ilegible en el código («20235») y siglas «MDT/6M»: año de la fecha, siglas corregidas.
+        texto=lema+'Tamburco, 28 de octubre del 2025.\nCONFORMIDAD DE COMPRA N? 004-20235-MDT/6M\n'
+        ficha,ev=completar_desde_archivo({'tipo':'Acta'},{},'Scan2.pdf','CONFORMIDAD/Scan2.pdf',[texto])
+        self.assertEqual((ficha['tipo'],ficha['numero'],ficha['anio'],ficha['siglas']),('Conformidad de compra','004',2025,'MDT/GM'))
+        self.assertTrue(ev['numero']['requiere_revision'])
+        # Fecha imposible («2075») con código 2025: vale el año del código y se pide revisar.
+        texto=lema+'Tamburco, 28 de mayo del 2075.\nCONFORMIDAD DE SERVICIOS N° 051-2025-MDT/GM\n'
+        ficha,ev=completar_desde_archivo({},{},'Scan3.pdf','CONFORMIDAD/Scan3.pdf',[texto])
+        self.assertEqual(ficha['fecha'],'2025-05-28'); self.assertTrue(ev['fecha']['requiere_revision'])
+        # Solicitud de modificación del CMN impresa desde el SIGA, sin el prefijo «ANEXO N° 05».
+        texto=('Sistema Integrado de Gestión Administrativa ( ( Fecha: 29/08/2025\nMódulo de Logística Hora : 15:57:19\n'
+               'Mn SOLICITUD DE MODIFICACIÓN DEL CUADRO MULTIANUAL DE NECESIDADES N? 0000000799 Paginas: 3 de 3\n')
+        ficha,ev=completar_desde_archivo({},{},'Scan4.pdf','CONFORMIDAD/Scan4.pdf',[texto])
+        self.assertEqual((ficha['tipo'],ficha['numero'],ficha['fecha'],ficha['anio']),
+                         ('Solicitud de modificación del cuadro multianual de necesidades','0799','2025-08-29',2025))
+        self.assertNotIn('siglas',ficha)
+
     def test_33_ordenes_y_anexos_del_siga(self):
         from lectura import completar_desde_archivo
         orden = ('Sistema Integrado de Gestión Administrativa\nMódulo de Logística\n'
@@ -1248,11 +1197,6 @@ class GestionTest(unittest.TestCase):
         self.assertEqual(remitente_siga('UNIDAD EJECUTORA: MUNICIPALIDAD DISTRITAL DE TAMBURCO oia] mes | Año |')[0],
                          'MUNICIPALIDAD DISTRITAL DE TAMBURCO')
 
-    def test_23_expedientes_comodines_literales(self):
-        r=self.clientes['admin'].get('/api/operaciones/expedientes',params={'q':'%'})
-        self.assertEqual(r.status_code,200,r.text)
-        self.assertTrue(all('%' in (e['codigo']+e['titulo']) for e in r.json()['items']))
-
     def test_32_cambio_de_contrasena_propia(self):
         c=self.clientes['registro']
         r=c.post('/api/auth/clave',json={'actual':'Equivocada123','nueva':'OtraClaveSegura77'})
@@ -1271,22 +1215,7 @@ class GestionTest(unittest.TestCase):
             self.assertEqual(nuevo.post('/api/auth/ingresar',json={'correo':'registro@prueba.local','clave':'OtraClaveSegura77'}).status_code,200)
         self.assertEqual(c.post('/api/auth/clave',json={'actual':'OtraClaveSegura77','nueva':'ClaveParaPrueba99'}).status_code,200)
 
-    def test_32c_estadisticas_notificaciones_y_perfil(self):
-        import zipfile, io as _io
-        doc=self.cargar('estadistica'); self.assertIn(self.aprobar(doc).status_code,(200,409))  # 409: ya hay una Carta 019-2024 de otra prueba
-        datos=self.clientes['consulta'].get('/api/panel/estadisticas').json()
-        self.assertGreaterEqual(datos['total'],1)
-        self.assertTrue(any(t['tipo']=='Carta' and t['emitidos']>=1 for t in datos['por_tipo']))
-        self.assertTrue(any(a['anio']==2024 for a in datos['por_anio']))
-        del_anio=self.clientes['consulta'].get('/api/panel/estadisticas?anio=2024').json()
-        self.assertEqual(len(del_anio['por_mes']),12)
-        self.assertGreaterEqual(del_anio['por_mes'][0]['cantidad'],1)  # fecha 2024-01-26
-        # Exportar: solo admin y revisor; el Excel es un .xlsx válido con el total.
-        self.assertEqual(self.clientes['consulta'].get('/api/panel/estadisticas/excel').status_code,403)
-        r=self.clientes['revisor'].get('/api/panel/estadisticas/excel?anio=2024')
-        self.assertEqual(r.status_code,200,r.text)
-        hoja=zipfile.ZipFile(_io.BytesIO(r.content)).read('xl/worksheets/sheet1.xml').decode()
-        self.assertIn('TOTAL',hoja); self.assertIn('Enero',hoja)
+    def test_32c_notificaciones_y_perfil(self):
         # Notificaciones según el rol: el admin ve respaldos; todos, el aviso del código de recuperación.
         avisos=self.clientes['admin'].get('/api/panel/notificaciones').json()['items']
         self.assertTrue(any(a['id']=='sin-codigo-recuperacion' for a in avisos))

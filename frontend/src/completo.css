@@ -68,47 +68,6 @@ button.usuario-chip:hover, button.usuario-chip[aria-current="page"] { border-col
 .linea-tiempo .enlace { display: block; padding: 0; border: 0; background: none; color: var(--verde); text-align: left; font-size: 13px; cursor: pointer; text-decoration: underline; }
 @media (max-width: 900px) { .perfil-columnas { grid-template-columns: 1fr; } .perfil-cabecera { flex-direction: column; text-align: center; } }
 
-/* --- Estadísticas del archivo -------------------------------------------------------- */
-.estadisticas { margin-top: 18px; }
-.estadisticas-cabecera { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 12px; }
-.estadisticas-cabecera h2 { margin: 0; }
-.estadisticas-cabecera .acciones { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
-.estadisticas-cabecera button { display: inline-flex; gap: 6px; align-items: center; }
-.estadisticas-anio { display: grid; gap: 4px; font-size: 13px; color: var(--suave); }
-.estadisticas-cifras { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 16px 0; }
-.estadisticas-cifras article { display: grid; gap: 4px; padding: 14px 16px; border-radius: 12px; background: #f7faf9; border: 1px solid var(--linea); }
-.estadisticas-cifras span { color: var(--suave); font-size: 13px; }
-.estadisticas-cifras strong { font-size: 26px; }
-.estadisticas-cifras em { font-style: normal; color: var(--suave); font-size: 18px; }
-.estadisticas-cifras small { color: var(--suave); font-size: 12px; }
-.estadisticas-cifras .indicador-atencion { background: #fff8ee; border-color: #f1c58f; }
-.barra-movimiento { height: 8px; border-radius: 999px; background: #8fb7e0; overflow: hidden; }
-.barra-movimiento i { display: block; height: 100%; background: var(--verde); }
-.estadisticas-graficos { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 22px; }
-.estadisticas-graficos figure { margin: 0; padding: 16px; border: 1px solid var(--linea); border-radius: 12px; }
-.estadisticas-graficos figcaption { font-weight: 700; margin-bottom: 12px; }
-.barras-horizontales { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
-.barras-horizontales li { display: grid; grid-template-columns: minmax(110px, 38%) 1fr auto; gap: 10px; align-items: center; font-size: 13px; }
-.barra-etiqueta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.barra-pista { display: flex; height: 14px; border-radius: 999px; background: #eef3f1; overflow: hidden; }
-.barra-pista i { display: block; height: 100%; }
-.barra-pista .emitido, .leyenda-emitido i { background: var(--verde); }
-.barra-pista .recibido, .leyenda-recibido i { background: #5d9bd5; }
-.barra-pista .otro { background: #a9b7b2; }
-.estadisticas .grafico-leyenda { display: flex; gap: 14px; margin-top: 12px; font-size: 12.5px; color: var(--suave); }
-.estadisticas .grafico-leyenda span { display: inline-flex; gap: 6px; align-items: center; }
-.estadisticas .grafico-leyenda i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; }
-.columnas-serie { display: flex; align-items: flex-end; gap: 6px; min-height: 190px; overflow-x: auto; padding-bottom: 2px; }
-.columna-serie { flex: 1 0 34px; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 4px; padding: 0;
-  border: 0; background: none; font: inherit; color: inherit; cursor: pointer; }
-.columna-serie:disabled { cursor: default; opacity: 1; }
-.columna-barra { width: 70%; max-width: 38px; border-radius: 6px 6px 2px 2px; background: linear-gradient(180deg, #2a9a6a, var(--verde)); }
-.columna-serie:not(:disabled):hover .columna-barra { background: var(--verde-oscuro); }
-.columna-valor { font-size: 11.5px; color: var(--suave); }
-.columna-serie small { font-size: 12px; color: var(--suave); }
-.nota-grafico { font-size: 12.5px; margin: 10px 0 0; }
-@media (max-width: 900px) { .estadisticas-graficos { grid-template-columns: 1fr; } }
-
 /* --- Búsqueda: recientes y resaltado ----------------------------------------------- */
 .busquedas-recientes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
 .busquedas-recientes small { display: inline-flex; align-items: center; gap: 4px; color: var(--suave); }
@@ -129,5 +88,3 @@ button.usuario-chip:hover, button.usuario-chip[aria-current="page"] { border-col
   .panel-notificaciones { position: fixed; top: 64px; left: 8px; right: 8px; width: auto; }
 }
 @media (max-width: 380px) { .cabecera .identidad-texto { display: none; } }
-.estadisticas .grafico-leyenda .leyenda-emitido i { background: var(--verde); }
-.estadisticas .grafico-leyenda .leyenda-recibido i { background: #5d9bd5; }

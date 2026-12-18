@@ -27,7 +27,6 @@ from cargas import router as cargas_router, iniciar_trabajador
 from respaldos import iniciar_respaldos_automaticos
 from nombres import nombre_desde_ficha, sugerencia_nombre, validar_nombre
 import ia
-from avance import router as avance_router
 from panel import router as panel_router
 from operaciones import router as operaciones_router
 from starlette.concurrency import run_in_threadpool
@@ -38,7 +37,6 @@ app.include_router(usuarios_router)
 app.include_router(gestion_router)
 app.include_router(cargas_router)
 app.include_router(ia.router)
-app.include_router(avance_router)
 app.include_router(operaciones_router)
 app.include_router(panel_router)
 

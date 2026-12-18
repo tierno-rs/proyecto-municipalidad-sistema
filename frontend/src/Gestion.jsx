@@ -1,5 +1,5 @@
 import { plural } from './texto';
-import { Papelera } from './Operaciones';
+import { Papelera, UbicacionEnBloque } from './Operaciones';
 import React, { useEffect, useRef, useState } from 'react';
 
 const json = (method, body) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -8,7 +8,7 @@ const json = (method, body) => ({ method, headers: { 'Content-Type': 'applicatio
 export const ROLES = {
   consulta: { nombre: 'Consulta', icono: 'search', detalle: 'Busca, ve y descarga documentos aprobados. No puede cargar ni cambiar nada.' },
   registro: { nombre: 'Registro', icono: 'upload_file', detalle: 'Además de consultar, carga PDF y completa sus fichas. Un revisor las aprueba.' },
-  revisor: { nombre: 'Revisor', icono: 'fact_check', detalle: 'Carga, revisa y aprueba fichas. Gestiona expedientes y descarga reportes.' },
+  revisor: { nombre: 'Revisor', icono: 'fact_check', detalle: 'Carga, revisa y aprueba fichas del archivo.' },
   admin: { nombre: 'Administrador', icono: 'admin_panel_settings', detalle: 'Todo lo anterior, más cuentas de usuario, respaldos, catálogos y papelera.' },
   pendiente: { nombre: 'Sin acceso', icono: 'block', detalle: 'La cuenta existe pero no puede entrar hasta que le asignes un permiso.' },
 };
@@ -58,7 +58,7 @@ export function Historial({ api, id }) {
   </details>;
 }
 
-export function Gestion({ api, user, alRestaurar }) {
+export function Gestion({ api, user, alRestaurar, tipos = [], anios = [] }) {
   const [tab, setTab] = useState('usuarios');
   const [usuarios, setUsuarios] = useState([]);
   const [auditoria, setAuditoria] = useState({ items: [], total: 0 });
@@ -85,9 +85,10 @@ export function Gestion({ api, user, alRestaurar }) {
   useEffect(() => { cargar(); }, [tab, pagina, filtroUsuario]);
   async function accion(fn) { setBusy(true); setError(''); setAviso(''); try { const r = await fn(); setAviso(r.mensaje || 'Cambios guardados.'); await cargar(); } catch(e) { setError(e.message); } finally { setBusy(false); } }
   return <><h1>Administración</h1><div className="acciones gestion-tabs" role="group" aria-label="Administración">
-    {[['usuarios','Usuarios'],['auditoria','Bitácora'],['papelera','Papelera'],['catalogos','Catálogos'],['respaldos','Respaldos y estado']].map(([k,v]) => <button key={k} aria-pressed={tab === k} onClick={() => { setTab(k); setAviso(''); setClaveUsuario(null); }}>{v}</button>)}
+    {[['usuarios','Usuarios'],['auditoria','Bitácora'],['papelera','Papelera'],['ubicaciones','Ubicación física'],['catalogos','Catálogos'],['respaldos','Respaldos y estado']].map(([k,v]) => <button key={k} aria-pressed={tab === k} onClick={() => { setTab(k); setAviso(''); setClaveUsuario(null); }}>{v}</button>)}
   </div>{error && !editar && <p role="alert" className="error">{error}</p>}{aviso && <p role="status" className="destino">{aviso}</p>}
     {tab === 'papelera' && <Papelera api={api} alRestaurar={alRestaurar} />}
+    {tab === 'ubicaciones' && <UbicacionEnBloque api={api} tipos={tipos} anios={anios} />}
     {tab === 'usuarios' && <section className="panel"><div className="fila encabezado-usuarios"><div><h2>Cuentas y permisos</h2><p className="suave">Aquí das acceso al archivo: cada persona entra con su correo y tiene solo los permisos que le asignes.</p></div>
       {!editar && <button className="primario" disabled={busy} onClick={() => { setClaveUsuario(null); setEditar({nombre:'',correo:'',rol:'consulta',activo:true}); }}><span className="material-symbols-outlined" aria-hidden="true">person_add</span>Crear usuario</button>}</div>
       {editar && <FormularioUsuario key={editar.id || 'nuevo'} editar={editar} busy={busy} error={error} propio={editar.id === user.uid} cancelar={() => { setEditar(null); setError(''); }} guardar={datos => { if (editar.id) datos.activo = Boolean(editar.activo); accion(async () => { const r = await api('/gestion/usuarios' + (editar.id ? '/' + editar.id : ''), json(editar.id ? 'PATCH' : 'POST', datos)); setEditar(null); return r; }); }} />}

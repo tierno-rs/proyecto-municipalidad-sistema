@@ -112,32 +112,9 @@ test('recorrido municipal completo en base aislada',async({page})=>{
   await expect(page.getByText('Página 1 de 2',{exact:true})).toBeVisible();
   await page.getByRole('navigation',{name:'Páginas de resultados'}).getByRole('button',{name:'Siguiente'}).click();
   await expect(page.getByText('Página 2 de 2',{exact:true})).toBeVisible();
-  await page.getByRole('button',{name:'Expedientes',exact:true}).click();
-  await page.getByRole('button',{name:'Nuevo expediente',exact:true}).click();
-  await page.getByLabel('Código',{exact:true}).fill('EXP-E2E-001');
-  await page.getByLabel('Título',{exact:true}).fill('Mantenimiento de impresoras');
-  await page.getByLabel('Responsable',{exact:true}).selectOption({label:'Administrador de prueba'});
-  await page.getByLabel('Fecha límite',{exact:true}).fill('2020-01-01');
-  await page.getByRole('button',{name:'Guardar expediente'}).click();
-  await expect(page.getByText('Expediente creado.',{exact:true})).toBeVisible();
-  await expect(page.getByText(/días vencido/)).toBeVisible();
-  await page.getByRole('button',{name:'Ver expediente',exact:true}).click();
-  await page.getByLabel('Agregar documento aprobado').fill('987');
-  await page.getByRole('button',{name:'Buscar en archivo'}).click();
-  await page.getByRole('button',{name:'Agregar al expediente'}).click();
-  await expect(page.getByRole('button',{name:'Ver PDF',exact:true})).toBeVisible();
-  const descarga=page.waitForEvent('download');
-  await page.getByRole('link',{name:'Descargar PDF',exact:true}).click();
-  expect((await descarga).suggestedFilename()).toBe('archivo-gerencia.pdf');
-  await page.getByRole('button',{name:'Editar',exact:true}).click();
-  await page.getByLabel('Estado',{exact:true}).selectOption('concluido');
-  await page.getByLabel('Motivo de cierre',{exact:true}).fill('Mantenimiento completado y respuesta entregada al solicitante.');
-  await page.getByRole('button',{name:'Guardar expediente'}).click();
-  await expect(page.getByText('Expediente actualizado.',{exact:true})).toBeVisible();
-  await page.getByRole('button',{name:'Ver expediente',exact:true}).click();
-  await expect(page.getByText('Trámite concluido',{exact:true})).toBeVisible();
-  await page.getByText(/Historial del trámite/).click();
-  await expect(page.getByText('editar expediente',{exact:true})).toBeVisible();
+  // La ubicación física en bloque ahora está en Administración.
+  await page.getByRole('button',{name:'Administración',exact:true}).click();
+  await page.getByRole('button',{name:'Ubicación física',exact:true}).click();
   // Ubicación física en bloque: primero la vista previa, luego la asignación.
   const ubicacion=page.locator('.ubicacion-bloque');
   await ubicacion.getByLabel('Año de los documentos').selectOption('2026');
@@ -150,7 +127,7 @@ test('recorrido municipal completo en base aislada',async({page})=>{
   await ubicacion.getByRole('button',{name:'Asignar a 1 documento'}).click();
   await expect(ubicacion.getByText('Ubicación «Estante 2, Caja 5» asignada a 1 de 1 documento.')).toBeVisible();
   await page.evaluate(()=>window.scrollTo(0,0));
-  await page.screenshot({path:'test-results/expedientes-desktop.png',fullPage:true});
+  await page.screenshot({path:'test-results/ubicacion-desktop.png',fullPage:true});
   await page.setViewportSize({width:390,height:844});
   await page.getByRole('button',{name:'Inicio',exact:true}).click();
   await expect(page.getByRole('heading',{name:/^Buen(os|as) (días|tardes|noches)/})).toBeVisible();
@@ -174,16 +151,8 @@ for(const rol of ['consulta','registro','revisor']){
       await page.getByRole('button',{name:/^Carga y revisión/}).click();
       await expect(page.getByRole('button',{name:'Elegir PDF',exact:true})).toBeVisible();
     }
-    await page.getByRole('navigation',{name:'Secciones del archivo'}).getByRole('button',{name:/^Expedientes/}).click();
-    if(rol==='consulta'){
-      await expect(page.getByRole('button',{name:'Nuevo expediente',exact:true})).toHaveCount(0);
-      await expect(page.getByRole('link',{name:'Descargar PDF',exact:true})).toHaveCount(0);
-    }else{
-      await page.getByRole('button',{name:'Nuevo expediente',exact:true}).click();
-      if(rol==='registro')await expect(page.getByLabel('Responsable',{exact:true})).toBeDisabled();
-      else await expect(page.getByLabel('Responsable',{exact:true})).toBeEnabled();
-      await page.getByRole('button',{name:'Cancelar',exact:true}).click();
-    }
+    // Avance y Expedientes ya no forman parte del menú.
+    await expect(page.getByRole('navigation',{name:'Secciones del archivo'}).getByRole('button',{name:/^(Avance|Expedientes)/})).toHaveCount(0);
   });
 }
 
@@ -313,7 +282,7 @@ test('un PDF repetido se elimina como duplicado y se abre el siguiente',async({p
   expect(errores).toEqual([]);
 });
 
-test('perfil, notificaciones, estadísticas y recuperación de contraseña con código',async({page})=>{
+test('perfil, notificaciones y recuperación de contraseña con código',async({page})=>{
   const errores=[];
   page.on('pageerror',e=>errores.push(e.message));
   await page.goto('/');
@@ -340,11 +309,6 @@ test('perfil, notificaciones, estadísticas y recuperación de contraseña con c
   expect(codigo).toMatch(/^[A-Z2-9]{5}(-[A-Z2-9]{5}){3}$/);
   await page.screenshot({path:'test-results/codigo-recuperacion.png'});
   await dialogo.getByRole('button',{name:'Ya lo guardé'}).click();
-  // Estadísticas en Avance.
-  await page.getByRole('navigation',{name:'Secciones del archivo'}).getByRole('button',{name:/^Avance/}).click();
-  await expect(page.getByRole('heading',{name:'Composición del archivo'})).toBeVisible();
-  await expect(page.getByRole('button',{name:'Exportar a Excel'})).toBeVisible();
-  await page.screenshot({path:'test-results/estadisticas.png',fullPage:true});
   // Olvidé la contraseña: se recupera con el código y luego se vuelve a la original.
   await page.getByRole('button',{name:'Cerrar sesión'}).click();
   await page.getByRole('button',{name:'¿Olvidaste tu contraseña?'}).click();

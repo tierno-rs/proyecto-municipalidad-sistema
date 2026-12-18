@@ -1,6 +1,4 @@
 import ProteccionInterfaz from './ProteccionInterfaz';
-import Avance from './Avance';
-import Expedientes from './Operaciones';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource/instrument-sans/400.css';
@@ -16,6 +14,7 @@ import './tema.css';
 import './acceso.css';
 import './interior.css';
 import './completo.css';
+import './pulido.css';
 import { Gestion, Historial, CargasServidor, ROLES } from './Gestion';
 import Perfil from './Perfil';
 import Notificaciones from './Notificaciones';
@@ -34,14 +33,12 @@ const movimientos = ['Recibido', 'Emitido'];
 const pantallas = [
   ['inicio', 'Inicio', 'dashboard'],
   ['carga', 'Carga y revisión', 'upload_file'],
-  ['avance', 'Avance', 'bar_chart'],
-  ['expedientes', 'Expedientes', 'folder_special'],
   ['asistente', 'Consultar con IA', 'auto_awesome'],
 ];
 // Una línea bajo cada sección del menú: dice para qué sirve sin tener que entrar.
 const DESCRIPCION_PANTALLA = {
-  inicio: 'Resumen y búsqueda', carga: 'Sube PDF y aprueba fichas', avance: 'Cifras del trabajo',
-  expedientes: 'Trámites y reportes', asistente: 'Pregunta con tus palabras', gestion: 'Usuarios y respaldos', perfil: 'Mi cuenta y actividad',
+  inicio: 'Resumen y búsqueda', carga: 'Sube PDF y aprueba fichas',
+  asistente: 'Pregunta con tus palabras', gestion: 'Usuarios y respaldos', perfil: 'Mi cuenta y actividad',
 };
 const iniciales = nombre => String(nombre || '?').trim().split(/\s+/).filter(Boolean).slice(0, 2).map(p => p[0]).join('').toUpperCase() || '?';
 const campos = [
@@ -488,6 +485,19 @@ function Registros({ docs, abrir, carpeta, destacado, resaltar, vacio = 'No hay 
   </article>)}</div></div>;
 }
 
+// Filas compactas para el inicio: nombre, asunto en una línea, fecha y movimiento; toda la fila abre el PDF.
+function ListaCompacta({ docs, abrir, vacio }) {
+  if (!docs.length) return <div className="vacio vacio-ilustrado"><Icono nombre="draft" /><p>{vacio}</p></div>;
+  return <ul className="lista-reciente">{docs.map(doc => { const ficha = doc.ficha || {}; return <li key={doc.id}>
+    <button type="button" onClick={() => abrir(doc)}>
+      <span className={'compacta-icono mov-' + String(ficha.movimiento || 'pendiente').toLowerCase()}><Icono nombre="description" /></span>
+      <span className="compacta-texto"><strong>{nombre(doc)}</strong><small>{ficha.asunto || 'Sin asunto registrado'}</small></span>
+      <span className="compacta-meta">{ficha.fecha && <small>{fechaLegible(ficha.fecha)}</small>}
+        {ficha.movimiento && <span className={'estado estado-' + ficha.movimiento.toLowerCase()}>{ficha.movimiento}</span>}</span>
+      <Icono nombre="chevron_right" />
+    </button></li>; })}</ul>;
+}
+
 function ResultadosBusqueda({ docs, abrir, carpeta, servidor, alPagina, ocupado, resaltar }) {
   const [pagina, setPagina] = useState(0);
   const resumen = useRef(null);
@@ -842,7 +852,6 @@ function App() {
   const [user, setUser] = useState(undefined);
   const [sesion, setSesion] = useState(null);
   const [pantalla, setPantalla] = useState('inicio');
-  const [alertasTramites, setAlertasTramites] = useState(0);
   const [vistaInicio, setVistaInicio] = useState('resumen');
   const [docs, setDocs] = useState([]);
   const [cambiandoClave, setCambiandoClave] = useState(false);
@@ -919,13 +928,6 @@ function App() {
     window.addEventListener('sesion-vencida', vencida);
     return () => { controlador.abort(); window.removeEventListener('sesion-vencida', vencida); };
   }, []);
-  useEffect(() => {
-    if (!user) {setAlertasTramites(0);return;}
-    let activa=true;
-    const actualizar=()=>api('/operaciones/alertas').then(d=>{if(activa)setAlertasTramites(d.total);}).catch(()=>{});
-    actualizar();const timer=setInterval(actualizar,60000);
-    return ()=>{activa=false;clearInterval(timer);};
-  },[user,pantalla]);
   async function cerrarSesion() {
     if (!permitirSalida()) return;
     try { await api('/auth/salir', { method: 'POST' }); setSesion(null); setUser(null); setPantalla('inicio'); setVistaInicio('resumen'); }
@@ -1298,6 +1300,8 @@ Irá a la papelera (el administrador puede restaurarlo) y se abrirá el siguient
     <a className="saltar-contenido" href="#contenido-principal">Ir al contenido</a>
     {user !== null && <header className="cabecera"><div className="fila"><div className="identidad"><div className="logo-institucional"><img className="logo-municipal" src="/logo-tamburco.png?v=original" width="66" height="74" alt="Escudo de la Municipalidad Distrital de Tamburco" decoding="async" /></div><div className="identidad-texto"><strong>Gerencia Municipal</strong><p>Municipalidad Distrital de Tamburco</p></div></div>
       <span className="cabecera-archivo"><Icono nombre="folder_copy" />Archivo digital</span>
+      {sesion && <div className="cabecera-seccion" aria-hidden="true"><small>Archivo digital de Gerencia</small>
+        <strong>{{ inicio: 'Inicio', carga: 'Carga y revisión', asistente: 'Consultar con IA', gestion: 'Administración', perfil: 'Mi perfil' }[pantalla] || 'Inicio'}</strong></div>}
       {sesion && <Notificaciones api={api} usuario={user.uid} navegar={destino => navegar(destino === 'gestion' && user.rol !== 'admin' ? 'inicio' : destino)} />}
       {user && <button type="button" className="usuario-chip" title={(user.correo || '') + ' · Ver mi perfil'} onClick={() => sesion && navegar('perfil')} aria-current={pantalla === 'perfil' ? 'page' : undefined}><span className="avatar" aria-hidden="true">{iniciales(user.nombre)}</span><span className="usuario-datos"><strong>{user.nombre || 'Mi cuenta'}</strong><small>{ROLES[user.rol]?.nombre || 'Personal de Gerencia'}</small></span></button>}
       {user && <button className="boton-salir" onClick={cerrarSesion}><Icono nombre="logout" /><span>Cerrar sesión</span></button>}</div></header>}
@@ -1306,15 +1310,17 @@ Irá a la papelera (el administrador puede restaurarlo) y se abrirá el siguient
       <div className="menu-titulo">Mi archivo</div>
       {pantallas.filter(([key]) => (key !== 'carga' || puede('cargar') || puede('aprobar')) && (key !== 'asistente' || iaHabilitada)).map(([key, label, icono]) =>
       <button key={key} aria-current={pantalla === key ? 'page' : undefined} onClick={() => navegar(key)} title={DESCRIPCION_PANTALLA[key]}
-        aria-label={label + (key === 'carga' && pendientes.length > 0 ? `, ${plural(pendientes.length, 'pendiente')}` : key === 'expedientes' && alertasTramites > 0 ? `, ${plural(alertasTramites, 'alerta')}` : '')}>
+        aria-label={label + (key === 'carga' && pendientes.length > 0 ? `, ${plural(pendientes.length, 'pendiente')}` : '')}>
         <Icono nombre={icono} /><span className="menu-texto">{label}<small>{DESCRIPCION_PANTALLA[key]}</small></span>
         {key === 'carga' && pendientes.length > 0 && <span className="menu-contador">{pendientes.length}</span>}
-        {key === 'expedientes' && alertasTramites > 0 && <span className="menu-contador" title="Trámites vencidos o próximos a vencer">{alertasTramites}</span>}
       </button>)}
       {user.rol === 'admin' && <button aria-current={pantalla === 'gestion' ? 'page' : undefined} onClick={() => navegar('gestion')} aria-label="Administración" title={DESCRIPCION_PANTALLA.gestion}><Icono nombre="settings" /><span className="menu-texto">Administración<small>{DESCRIPCION_PANTALLA.gestion}</small></span></button>}
-      <div className="menu-pie"><span className="avatar" aria-hidden="true">{iniciales(user.nombre)}</span><span>{user.nombre || 'Mi cuenta'}<small>{ROLES[user.rol]?.nombre || 'Personal de Gerencia'}</small>
-        <button type="button" className="cambiar-clave" onClick={() => navegar('perfil')} aria-current={pantalla === 'perfil' ? 'page' : undefined}><Icono nombre="account_circle" />Mi perfil</button>
-        <button type="button" className="cambiar-clave" onClick={() => setCambiandoClave(true)}><Icono nombre="key" />Cambiar contraseña</button></span></div>
+      <div className="menu-pie">
+        <div className="menu-pie-usuario"><span className="avatar" aria-hidden="true">{iniciales(user.nombre)}</span>
+          <span><strong>{user.nombre || 'Mi cuenta'}</strong><small>{ROLES[user.rol]?.nombre || 'Personal de Gerencia'}</small></span></div>
+        <div className="menu-pie-acciones">
+          <button type="button" className="cambiar-clave" onClick={() => navegar('perfil')} aria-current={pantalla === 'perfil' ? 'page' : undefined}><Icono nombre="account_circle" />Mi perfil</button>
+          <button type="button" className="cambiar-clave" aria-label="Cambiar contraseña" title="Cambiar contraseña" onClick={() => setCambiandoClave(true)}><Icono nombre="key" />Contraseña</button></div></div>
     </nav>}
     <main id="contenido-principal" tabIndex={-1} data-pantalla={user ? pantalla : undefined} className={user === null ? "pantalla-acceso" : "marco" + (pantalla === "inicio" ? " inicio-compacto" : "")}>
       {user === undefined && <p role="status">Verificando sesión…</p>}
@@ -1349,7 +1355,6 @@ Irá a la papelera (el administrador puede restaurarlo) y se abrirá el siguient
             ['upload_file', 'Cargar PDF', 'Sube escaneos y el sistema los lee', () => { setRevision(null); navegar('carga'); }, puede('cargar')],
             ['fact_check', 'Revisar fichas', pendientes.length ? plural(pendientes.length, 'ficha esperando', 'fichas esperando') : 'No hay fichas pendientes', () => navegar('carga'), puede('aprobar'), pendientes.length],
             ['auto_awesome', 'Preguntar a la IA', 'Encuentra documentos con tus palabras', () => navegar('asistente'), iaHabilitada],
-            ['folder_copy', 'Expedientes', 'Trámites, plazos y reportes', () => navegar('expedientes'), true],
           ].filter(a => a[4]).map(([icono, titulo, detalle, accion, , contador]) => <button type="button" key={titulo} className={'acceso-rapido acceso-' + icono} onClick={accion}>
             <span className="acceso-rapido-icono"><Icono nombre={icono} />{contador > 0 && <span className="acceso-rapido-contador">{contador}</span>}</span>
             <span><strong>{titulo}</strong><small>{detalle}</small></span><Icono nombre="chevron_right" />
@@ -1380,7 +1385,7 @@ Irá a la papelera (el administrador puede restaurarlo) y se abrirá el siguient
         <div className="inicio-paneles">
           <section aria-labelledby="ultimos-registros">
             <div className="encabezado-seccion"><h2 id="ultimos-registros"><Icono nombre="history" />Últimos registros</h2></div>
-            <Registros docs={[...docs].sort((a,b) => String(b.aprobado || '').localeCompare(String(a.aprobado || ''))).slice(0, 4)} abrir={setVisor} carpeta={abrirCarpeta} />
+            <ListaCompacta docs={[...docs].sort((a,b) => String(b.aprobado || '').localeCompare(String(a.aprobado || ''))).slice(0, 6)} abrir={setVisor} vacio="Aún no hay documentos aprobados." />
           </section>
           <section aria-labelledby="revision-inicio">
             <div className="encabezado-seccion"><h2 id="revision-inicio"><Icono nombre="pending_actions" />Por revisar{pendientes.length > 0 && <span className="menu-contador">{pendientes.length}</span>}</h2></div>
@@ -1388,7 +1393,7 @@ Irá a la papelera (el administrador puede restaurarlo) y se abrirá el siguient
               <button type="button" onClick={() => { navegar('carga'); abrirDesdeCarga(doc); }}>
                 <Icono nombre="description" /><span>{doc.original}</span><span className="accion-revisar">Revisar →</span>
               </button>
-            </li>)}</ul> : <p className="vacio">No hay fichas pendientes.</p>}
+            </li>)}</ul> : <div className="vacio vacio-ilustrado"><Icono nombre="task_alt" /><p>Todo al día: no hay fichas pendientes.</p></div>}
             {puede('aprobar') && <FichasIncompletas recarga={docs} corregir={doc => { vistasIncompletas.current = new Set(); setRevision({ ...doc, enColaIncompletas: true }); navegar('carga'); }} />}
           </section>
         </div>
@@ -1547,11 +1552,9 @@ Irá a la papelera (el administrador puede restaurarlo) y se abrirá el siguient
             clasificar={puede('aprobar') ? clasificarPendientes : undefined} procesando={procesando} /></ProteccionInterfaz>
         </div>
       </>}
-      {sesion && pantalla === 'avance' && <Avance api={api} user={user} />}
       {sesion && pantalla === 'perfil' && <Perfil api={api} roles={ROLES} iniciales={iniciales} cambiarClave={() => setCambiandoClave(true)}
         alCambiarNombre={nombre => setUser(u => ({ ...u, nombre }))} abrirDocumento={async id => { try { setVisor(await api('/documentos/' + id)); } catch (e) { setError(e.message); } }} />}
-      {sesion && pantalla === 'expedientes' && <Expedientes api={api} user={user} tipos={tipos} anios={anios.filter(a => a <= anioActual)} abrir={async id=>{try{setVisor(await api('/documentos/'+id));}catch(e){setError(e.message);}}} />}
-      {sesion && pantalla === 'gestion' && user.rol === 'admin' && <Gestion api={api} user={user} alRestaurar={recargar} />}
+      {sesion && pantalla === 'gestion' && user.rol === 'admin' && <Gestion api={api} user={user} alRestaurar={recargar} tipos={tipos} anios={anios.filter(a => a <= anioActual)} />}
       {sesion && pantalla === 'asistente' && <AsistenteArchivo api={api} alAbrir={async(id,pagina)=>{try{const doc=await api('/documentos/'+id);setVisor({...doc,_paginaInicial:pagina});}catch(e){setError(e.message);}}}/>}
     </main>
     </div>
