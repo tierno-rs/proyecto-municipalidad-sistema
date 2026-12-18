@@ -28,6 +28,7 @@ from respaldos import iniciar_respaldos_automaticos
 from nombres import nombre_desde_ficha, sugerencia_nombre, validar_nombre
 import ia
 from avance import router as avance_router
+from panel import router as panel_router
 from operaciones import router as operaciones_router
 from starlette.concurrency import run_in_threadpool
 
@@ -39,6 +40,7 @@ app.include_router(cargas_router)
 app.include_router(ia.router)
 app.include_router(avance_router)
 app.include_router(operaciones_router)
+app.include_router(panel_router)
 
 
 @app.middleware('http')
@@ -246,7 +248,7 @@ def puede_ver(usuario, doc):
 
 
 @app.delete('/api/documentos/{clave}')
-def eliminar_pendiente(clave: str, usuario: Usuario):
+def eliminar_pendiente(clave: str, usuario: Usuario, motivo: str = Query('', max_length=300)):
     permiso(usuario, 'aprobar')
     with conexion() as sql:
         sql.execute('SELECT estado,datos FROM documentos WHERE id=%s FOR UPDATE', (clave,))
@@ -261,7 +263,8 @@ def eliminar_pendiente(clave: str, usuario: Usuario):
         sql.execute("UPDATE documentos SET estado='eliminado',datos=%s WHERE id=%s", (json.dumps(doc, ensure_ascii=False), clave))
         sql.execute("UPDATE analisis_ia SET estado='fallido',error='Documento eliminado de revisión' WHERE documento_id=%s AND estado IN ('pendiente','procesando')", (clave,))
         auditar(sql, usuario['uid'], 'eliminar_pendiente', 'documentos', clave,
-                {'nombre': doc.get('nombre') or doc['original'], 'motivo': 'Retirado de revisión por no corresponder al archivo municipal'}, documento=clave)
+                {'nombre': doc.get('nombre') or doc['original'],
+                 'motivo': motivo.strip() or 'Retirado de revisión por no corresponder al archivo municipal'}, documento=clave)
     return {'mensaje': 'Documento eliminado de la lista de revisión.'}
 
 
@@ -342,7 +345,7 @@ def cargar(
         raise HTTPException(422, "El PDF está dañado, protegido o usa un formato que no se puede leer.") from error
     origen = ruta[:1000] or original
     completar_desde_archivo(sugerencia, evidencia, original, origen, paginas)
-    completar_numero_junto_al_titulo(sugerencia, evidencia, lambda: contenido)
+    completar_numero_junto_al_titulo(sugerencia, evidencia, lambda: contenido, paginas)
     leido = sugerencia.get('numero')
     revisado_ia = ia.habilitada() and desempatar_numero(
         sugerencia, evidencia, original, lambda: contenido, ia.transcribir_codigo, paginas=paginas, origen=origen) is not None
@@ -549,8 +552,8 @@ def preparar_pendiente(doc, releer=False):
         lectura = [previa['linea'] + '\n' + (paginas[0] if paginas else ''), *paginas[1:]]
     ficha, evidencia = sugerir(lectura)
     completar_desde_archivo(ficha, evidencia, doc["original"], doc["origen"], lectura, permitir_contexto=True)
-    if not doc['ficha'].get('numero') and not doc.get('numero_esquina_revisado') \
-            and completar_numero_junto_al_titulo(ficha, evidencia, lambda: repo.pdf(doc['id'])):
+    if not (doc['ficha'].get('numero') and doc['ficha'].get('fecha')) and not doc.get('numero_esquina_revisado') \
+            and completar_numero_junto_al_titulo(ficha, evidencia, lambda: repo.pdf(doc['id']), lectura):
         doc['numero_esquina_revisado'] = True  # una sola lectura de la esquina por documento (~5 s)
     if previa.get('validacion') in ('confirmado_ia', 'leido_ia') and doc['ficha'].get('numero'):
         # La IA ya leyó este número: se reutiliza en vez de volver a consultarla en cada apertura (~12-25 s).
@@ -570,6 +573,11 @@ def preparar_pendiente(doc, releer=False):
     doc.update(ficha={**doc["ficha"], **ficha}, evidencia={**doc["evidencia"], **evidencia}, paginas=paginas, avisos=avisos)
     if evidencia.get('tipo', {}).get('origen') == 'Título del documento' and doc['ficha'].get('tipo') in TITULOS_CON_NUMERO_SUELTO:
         doc['evidencia'].pop('titulo_documento', None)  # el nombre sale del tipo y el número («… N° 041-2025»)
+    if str(evidencia.get('tipo', {}).get('origen') or '').startswith('Título del formato del SIGA'):
+        # Las órdenes del SIGA no llevan siglas: no se conserva la de la carta que se había leído antes.
+        if not ficha.get('siglas'):
+            doc['ficha'].pop('siglas', None); doc['evidencia'].pop('siglas', None)
+        doc['evidencia'].pop('titulo_documento', None)
 
 
 def guardar_clasificacion(doc, duplicado=False, actor=None):

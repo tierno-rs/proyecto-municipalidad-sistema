@@ -15,7 +15,10 @@ import './diseno.css';
 import './tema.css';
 import './acceso.css';
 import './interior.css';
+import './completo.css';
 import { Gestion, Historial, CargasServidor, ROLES } from './Gestion';
+import Perfil from './Perfil';
+import Notificaciones from './Notificaciones';
 import NombreDocumento from './NombreDocumento';
 import { PanelIA, AsistenteArchivo } from './Inteligencia';
 
@@ -38,7 +41,7 @@ const pantallas = [
 // Una línea bajo cada sección del menú: dice para qué sirve sin tener que entrar.
 const DESCRIPCION_PANTALLA = {
   inicio: 'Resumen y búsqueda', carga: 'Sube PDF y aprueba fichas', avance: 'Cifras del trabajo',
-  expedientes: 'Trámites y reportes', asistente: 'Pregunta con tus palabras', gestion: 'Usuarios y respaldos',
+  expedientes: 'Trámites y reportes', asistente: 'Pregunta con tus palabras', gestion: 'Usuarios y respaldos', perfil: 'Mi cuenta y actividad',
 };
 const iniciales = nombre => String(nombre || '?').trim().split(/\s+/).filter(Boolean).slice(0, 2).map(p => p[0]).join('').toUpperCase() || '?';
 const campos = [
@@ -112,7 +115,8 @@ async function api(path, options = {}) {
     throw error;
   }
   const tipo = response.headers.get('content-type') || '';
-  return tipo.startsWith('application/pdf') || tipo.startsWith('image/') ? response.blob() : response.json();
+  // PDF, imágenes y hojas de Excel llegan como archivo; lo demás es JSON.
+  return tipo.startsWith('application/pdf') || tipo.startsWith('image/') || tipo.includes('spreadsheetml') ? response.blob() : response.json();
 }
 
 // Ilustración del inicio de sesión: documentos que flotan y uno que se archiva en la carpeta.
@@ -153,7 +157,14 @@ function Login({ alIngresar }) {
     try {
       const correo = String(data.get('email')).trim();
       if (recuperar) {
-        setAviso('Comunícate con el administrador del archivo para restablecer tu contraseña.');
+        if (data.get('nueva') !== data.get('repetir')) { setError('Las dos contraseñas nuevas no coinciden.'); return; }
+        const r = await api('/auth/recuperar', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ correo, codigo: String(data.get('codigo')).trim(), nueva: data.get('nueva') }),
+        });
+        formulario.current?.reset();
+        setRecuperar(false);
+        setAviso(r.mensaje);
       } else {
         const usuario = await api('/auth/ingresar', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -182,7 +193,7 @@ function Login({ alIngresar }) {
     <div className="acceso-formulario">
     <form ref={formulario} className="login" onSubmit={ingresar} aria-busy={busy}>
       <h1>{recuperar ? 'Recuperar contraseña' : 'Iniciar sesión'}</h1>
-      <p className="suave">{recuperar ? 'Por seguridad, solo el administrador del archivo puede restablecer tu contraseña.' : 'Ingresa tu correo y contraseña para continuar.'}</p>
+      <p className="suave">{recuperar ? 'Usa el código de recuperación que generaste en «Cambiar contraseña» y elige una contraseña nueva.' : 'Ingresa tu correo y contraseña para continuar.'}</p>
       {error && <p role="alert" className="error acceso-alerta"><Icono nombre="error" />{error}</p>}
       {aviso && <p role="status" className="destino acceso-alerta"><Icono nombre="info" />{aviso}</p>}
       {!recuperar && <>
@@ -198,8 +209,19 @@ function Login({ alIngresar }) {
         <button className="enlace-acceso" type="button" disabled={busy} onClick={() => cambiarModo(true)}>¿Olvidaste tu contraseña?</button>
       </>}
       {recuperar && <>
-        <ol className="pasos-recuperar"><li>Comunícate con el administrador del archivo de la Gerencia.</li><li>Te asignará una contraseña nueva.</li><li>Ingresa con ella y cámbiala desde «Cambiar contraseña».</li></ol>
-        <button className="primario boton-ingresar" type="button" onClick={() => cambiarModo(false)}><Icono nombre="arrow_back" />Volver a iniciar sesión</button>
+        <label htmlFor="correo-recuperar">Correo electrónico</label>
+        <div className="campo-acceso"><Icono nombre="mail" /><input id="correo-recuperar" type="email" name="email" placeholder="nombre@munitamburco.gob.pe" autoComplete="username" maxLength={254} disabled={busy} autoFocus required /></div>
+        <label htmlFor="codigo-recuperar">Código de recuperación</label>
+        <div className="campo-acceso"><Icono nombre="password" /><input id="codigo-recuperar" name="codigo" placeholder="XXXXX-XXXXX-XXXXX-XXXXX" autoComplete="off" spellCheck={false} maxLength={64} disabled={busy} required style={{ textTransform: 'uppercase' }} /></div>
+        <label htmlFor="nueva-recuperar">Nueva contraseña</label>
+        <div className="campo-acceso clave-acceso"><Icono nombre="lock" /><input id="nueva-recuperar" type={visible ? 'text' : 'password'} name="nueva" placeholder="Mínimo 10 caracteres, letras y números" autoComplete="new-password" minLength={10} disabled={busy} required />
+          <button type="button" disabled={busy} aria-label={visible ? 'Ocultar contraseña' : 'Mostrar contraseña'} aria-pressed={visible} title={visible ? 'Ocultar contraseña' : 'Mostrar contraseña'} onClick={() => setVisible(!visible)}><Icono nombre={visible ? 'visibility_off' : 'visibility'} /></button>
+        </div>
+        <label htmlFor="repetir-recuperar">Repite la nueva contraseña</label>
+        <div className="campo-acceso"><Icono nombre="lock" /><input id="repetir-recuperar" type={visible ? 'text' : 'password'} name="repetir" autoComplete="new-password" minLength={10} disabled={busy} required /></div>
+        <button className="primario boton-ingresar" disabled={busy}>{busy ? <><span className="girando" aria-hidden="true" />Guardando…</> : <>Cambiar mi contraseña<Icono nombre="arrow_forward" /></>}</button>
+        <button className="enlace-acceso" type="button" disabled={busy} onClick={() => cambiarModo(false)}>Volver a iniciar sesión</button>
+        <p className="acceso-ayuda"><Icono nombre="help" /><span>¿No tienes código? Pide al <strong>administrador del archivo</strong> que restablezca tu contraseña desde Administración → Usuarios.</span></p>
       </>}
       {!recuperar && <p className="acceso-ayuda"><Icono nombre="help" /><span>¿Aún no tienes cuenta? Pídele acceso al <strong>administrador del archivo</strong>.</span></p>}
       <small className="acceso-pie">Acceso del personal autorizado de la Gerencia Municipal.</small>
@@ -311,6 +333,25 @@ function DocumentoModal({ doc, cerrar, abrir, editar, renombrar, alRenombrar }) 
 function CambiarClave({ cerrar }) {
   const [datos, setDatos] = useState({ actual: '', nueva: '', repetir: '' });
   const [estado, setEstado] = useState({ ocupado: false, error: '', listo: '' });
+  const [modoCodigo, setModoCodigo] = useState(false);
+  const [codigo, setCodigo] = useState({ tiene: false, creado: null, nuevo: '', copiado: false });
+  useEffect(() => { api('/auth/codigo-recuperacion').then(r => setCodigo(c => ({ ...c, ...r }))).catch(() => {}); }, []);
+  async function generarCodigo(event) {
+    event.preventDefault();
+    setEstado({ ocupado: true, error: '', listo: '' });
+    try {
+      const r = await api('/auth/codigo-recuperacion', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ actual: datos.actual }) });
+      setCodigo({ tiene: true, creado: new Date().toISOString(), nuevo: r.codigo, copiado: false });
+      setEstado({ ocupado: false, error: '', listo: r.mensaje });
+      setDatos({ actual: '', nueva: '', repetir: '' });
+    } catch (err) { setEstado({ ocupado: false, error: err.message, listo: '' }); }
+  }
+  function cambiarModo(codigoActivo) {
+    setModoCodigo(codigoActivo);
+    setEstado({ ocupado: false, error: '', listo: '' });
+    setDatos({ actual: '', nueva: '', repetir: '' });
+    setCodigo(c => ({ ...c, nuevo: '', copiado: false }));
+  }
   const primerCampo = useRef(null);
   useEffect(() => {
     primerCampo.current?.focus();
@@ -330,6 +371,28 @@ function CambiarClave({ cerrar }) {
   }
   const campo = (clave, etiqueta, extra = {}) => <label>{etiqueta}<input type="password" required value={datos[clave]}
     onChange={e => setDatos({ ...datos, [clave]: e.target.value })} {...extra} /></label>;
+  if (modoCodigo) return <div className="fondo-modal" onMouseDown={e => { if (e.target === e.currentTarget) cerrar(); }}>
+    <form className="panel modal-clave" role="dialog" aria-modal="true" aria-labelledby="titulo-codigo" onSubmit={generarCodigo}>
+      <div className="fila"><h2 id="titulo-codigo"><Icono nombre="password" />Código de recuperación</h2><button type="button" onClick={cerrar} aria-label="Cerrar">✕</button></div>
+      <p className="suave">Si algún día olvidas tu contraseña, con tu correo y este código podrás poner una nueva desde «¿Olvidaste tu contraseña?», sin depender del administrador. Sirve una sola vez.</p>
+      {codigo.nuevo ? <>
+        <p className="codigo-recuperacion" aria-label="Tu código de recuperación">{codigo.nuevo}</p>
+        <p className="aviso">Anótalo o imprímelo y guárdalo en un lugar seguro: <strong>no se volverá a mostrar</strong>. Quien lo tenga junto con tu correo puede cambiar tu contraseña.</p>
+        <div className="acciones">
+          <button type="button" onClick={() => navigator.clipboard?.writeText(codigo.nuevo).then(() => setCodigo(c => ({ ...c, copiado: true })))}><Icono nombre="content_copy" />{codigo.copiado ? 'Copiado' : 'Copiar'}</button>
+          <button type="button" onClick={() => window.print()}><Icono nombre="print" />Imprimir</button>
+          <button type="button" className="primario" onClick={cerrar}>Ya lo guardé</button></div>
+      </> : <>
+        <p className={codigo.tiene ? 'destino' : 'aviso'} role="status">{codigo.tiene
+          ? 'Ya tienes un código generado' + (codigo.creado ? ' el ' + new Date(codigo.creado).toLocaleDateString('es-PE') : '') + '. Si generas otro, el anterior deja de servir.'
+          : 'Aún no tienes un código de recuperación. Genéralo ahora, mientras recuerdas tu contraseña.'}</p>
+        {campo('actual', 'Tu contraseña actual', { autoComplete: 'current-password', autoFocus: true })}
+        {estado.error && <p className="error" role="alert">{estado.error}</p>}
+        <div className="acciones"><button type="button" onClick={() => cambiarModo(false)}>Volver</button>
+          <button className="primario" disabled={estado.ocupado}>{estado.ocupado ? 'Generando…' : codigo.tiene ? 'Generar un código nuevo' : 'Generar código'}</button></div>
+      </>}
+    </form>
+  </div>;
   return <div className="fondo-modal" onMouseDown={e => { if (e.target === e.currentTarget) cerrar(); }}>
     <form className="panel modal-clave" role="dialog" aria-modal="true" aria-labelledby="titulo-clave" onSubmit={enviar}>
       <div className="fila"><h2 id="titulo-clave"><Icono nombre="key" />Cambiar contraseña</h2><button type="button" onClick={cerrar} aria-label="Cerrar">✕</button></div>
@@ -341,6 +404,8 @@ function CambiarClave({ cerrar }) {
       {estado.listo && <p className="destino" role="status">{estado.listo}</p>}
       <div className="acciones"><button type="button" onClick={cerrar}>{estado.listo ? 'Cerrar' : 'Cancelar'}</button>
         <button className="primario" disabled={estado.ocupado}>{estado.ocupado ? 'Guardando…' : 'Cambiar contraseña'}</button></div>
+      <button type="button" className="enlace-codigo" onClick={() => cambiarModo(true)}><Icono nombre="password" />
+        <span><strong>¿Y si olvido mi contraseña?</strong> {codigo.tiene ? 'Ya tienes un código de recuperación. Puedes generar otro.' : 'Genera tu código de recuperación.'}</span></button>
     </form>
   </div>;
 }
@@ -365,7 +430,27 @@ function FichasIncompletas({ corregir, recarga }) {
   </div>;
 }
 
-function Registros({ docs, abrir, carpeta, destacado, vacio = 'No hay documentos para mostrar.' }) {
+// Marca en el texto las palabras buscadas, sin distinguir tildes ni mayúsculas.
+const letraBase = c => { const b = c.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); return b.length === 1 ? b : c.toLowerCase(); };
+function Resaltado({ texto, palabras }) {
+  const valor = String(texto ?? '');
+  if (!palabras?.length || !valor) return valor;
+  const base = [...valor].map(letraBase).join('');
+  if (base.length !== valor.length) return valor;
+  const marcas = new Array(valor.length).fill(false);
+  for (const palabra of palabras) {
+    for (let i = base.indexOf(palabra); i >= 0; i = base.indexOf(palabra, i + 1)) marcas.fill(true, i, i + palabra.length);
+  }
+  const partes = [];
+  for (let i = 0; i < valor.length;) {
+    let j = i; while (j < valor.length && marcas[j] === marcas[i]) j++;
+    partes.push(marcas[i] ? <mark key={i}>{valor.slice(i, j)}</mark> : valor.slice(i, j)); i = j;
+  }
+  return partes;
+}
+const palabrasResaltables = q => [...new Set(String(q || '').split(/[^\p{L}\p{N}]+/u).map(p => [...p].map(letraBase).join('')).filter(p => p.length >= 3))];
+
+function Registros({ docs, abrir, carpeta, destacado, resaltar, vacio = 'No hay documentos para mostrar.' }) {
   const [vista, setVista] = useState('lista');
   if (!docs.length) return <p className="vacio">{vacio}</p>;
   return <div className={'coleccion-documentos vista-' + vista}>
@@ -384,16 +469,16 @@ function Registros({ docs, abrir, carpeta, destacado, vacio = 'No hay documentos
     <div className="documento-contenido">
       <div className="documento-cabecera"><span className="documento-icono"><Icono nombre="picture_as_pdf" /></span>
         <div><span className={'estado estado-' + String(doc.ficha.movimiento || 'pendiente').toLowerCase()}>{doc.ficha.movimiento || 'Pendiente'}</span>
-          <h3><button className="documento-titulo" type="button" onClick={() => abrir(doc)}>{nombre(doc)}</button></h3>
+          <h3><button className="documento-titulo" type="button" onClick={() => abrir(doc)}><Resaltado texto={nombre(doc)} palabras={resaltar} /></button></h3>
         </div>
       </div>
-      <p className="documento-asunto">{doc.ficha.asunto}</p>
+      <p className="documento-asunto"><Resaltado texto={doc.ficha.asunto} palabras={resaltar} /></p>
       <ul className="documento-datos">{[
         ['event', 'Fecha', doc.ficha.fecha && fechaLegible(doc.ficha.fecha)],
         ['person', 'De', doc.ficha.remitente],
         ['send', 'Para', doc.ficha.destinatario && (doc.ficha.destinatario.includes('; ') ? doc.ficha.destinatario.split('; ')[0] + ` y ${doc.ficha.destinatario.split('; ').length - 1} más` : doc.ficha.destinatario)],
         ['badge', 'Presentado por', doc.ficha.presentado_por],
-      ].filter(d => d[2]).map(([icono, etiqueta, valor]) => <li key={etiqueta} title={etiqueta + ': ' + valor}><Icono nombre={icono} /><span><span className="visualmente-oculto">{etiqueta}: </span>{valor}</span></li>)}</ul>
+      ].filter(d => d[2]).map(([icono, etiqueta, valor]) => <li key={etiqueta} title={etiqueta + ': ' + valor}><Icono nombre={icono} /><span><span className="visualmente-oculto">{etiqueta}: </span><Resaltado texto={valor} palabras={resaltar} /></span></li>)}</ul>
       {carpeta && doc.carpeta && <p className="ruta-registro"><Icono nombre="folder_open" />{ruta(doc.carpeta)}</p>}
       {doc.ficha.ubicacion_fisica && <p className="ruta-registro"><Icono nombre="inventory_2" />Ubicación física · {doc.ficha.ubicacion_fisica}</p>}
     </div>
@@ -403,7 +488,7 @@ function Registros({ docs, abrir, carpeta, destacado, vacio = 'No hay documentos
   </article>)}</div></div>;
 }
 
-function ResultadosBusqueda({ docs, abrir, carpeta, servidor, alPagina, ocupado }) {
+function ResultadosBusqueda({ docs, abrir, carpeta, servidor, alPagina, ocupado, resaltar }) {
   const [pagina, setPagina] = useState(0);
   const resumen = useRef(null);
   const total = servidor?.total ?? docs.length;
@@ -422,7 +507,7 @@ function ResultadosBusqueda({ docs, abrir, carpeta, servidor, alPagina, ocupado 
       {total > 1 ? `Mostrando ${inicio + 1}–${fin} de ${total} documentos` :
         plural(total, 'documento')}
     </p>
-    <Registros docs={servidor ? docs : docs.slice(inicio, fin)} abrir={abrir} carpeta={carpeta}
+    <Registros docs={servidor ? docs : docs.slice(inicio, fin)} abrir={abrir} carpeta={carpeta} resaltar={resaltar}
       vacio="No se encontraron documentos. Cambia la consulta o limpia los filtros." />
     {ultima > 0 && <nav className="archivos-paginacion fila" aria-label="Páginas de resultados">
       <small>Página {actual + 1} de {ultima + 1}</small>
@@ -434,7 +519,7 @@ function ResultadosBusqueda({ docs, abrir, carpeta, servidor, alPagina, ocupado 
   </section>;
 }
 
-function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar, tipos = tiposPredeterminados, anioMaximo, anioMinimo }) {
+function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar, eliminarDuplicado, tipos = tiposPredeterminados, anioMaximo, anioMinimo }) {
   const [ficha, setFicha] = useState({ siglas: '', fecha: '', remitente: '', destinatario: '', presentado_por: '', ubicacion_fisica: '', ...doc.ficha, ...doc._ia_aplicar });
   const [campo, setCampo] = useState('');
   const [busy, setBusy] = useState(false);
@@ -632,9 +717,14 @@ function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar, 
         <label className="check-linea"><input type="checkbox" checked={confirmarIncompleta} onChange={e => setConfirmarIncompleta(e.target.checked)} required />Revisé el PDF y el documento no indica {faltantes.join(' ni ')}.</label>
       </div>}
       <Historial api={api} id={doc.id} />
-      {coincidencias.length > 0 && <div className="aviso">
+      {coincidencias.length > 0 && <div className="aviso aviso-duplicado" role="status">
         <strong>Ya existe un documento con este código.</strong>
-        {coincidencias.map(item => <p key={item.id}>{item.ficha.asunto} <button type="button" onClick={() => abrir(item)}>Ver registro</button></p>)}
+        {coincidencias.map(item => <p key={item.id}>{item.nombre ? <b>{item.nombre}</b> : null} {item.ficha.asunto} <button type="button" onClick={() => abrir(item)}>Ver registro</button></p>)}
+        {puedeAprobar && doc.estado === 'pendiente' && eliminarDuplicado && <>
+          <p className="suave">Si es el mismo papel escaneado otra vez, retíralo: va a la papelera (se puede restaurar) y se abre el siguiente por revisar.</p>
+          <button type="button" className="boton-eliminar-duplicado" disabled={busy} onClick={() => eliminarDuplicado(doc, coincidencias[0])}>
+            <Icono nombre="delete" />Eliminar duplicado y pasar al siguiente</button>
+        </>}
       </div>}
       {puedeAprobar ? <div className="barra-aprobar">
           <small>{ficha.anio && ficha.tipo && ficha.movimiento ? 'Se guardará en ' + ruta([ficha.anio, ficha.tipo, ficha.movimiento === 'Emitido' ? 'Emitidos' : 'Recibidos']) : 'Completa los campos obligatorios'}</small>
@@ -756,6 +846,10 @@ function App() {
   const [vistaInicio, setVistaInicio] = useState('resumen');
   const [docs, setDocs] = useState([]);
   const [cambiandoClave, setCambiandoClave] = useState(false);
+  const [recientes, setRecientes] = useState([]);
+  useEffect(() => {
+    try { setRecientes(user?.uid ? JSON.parse(localStorage.getItem('archivo-busquedas-recientes:' + user.uid) || '[]') : []); } catch { setRecientes([]); }
+  }, [user?.uid]);
   const [resumenArchivo,setResumenArchivo]=useState({aprobados:0,grupos:[]});
   const totalAprobados = resumenArchivo.aprobados || resumenArchivo.grupos.reduce((n, g) => n + (g.cantidad || 0), 0);
   const [paginaCarpeta,setPaginaCarpeta]=useState(1);
@@ -834,7 +928,7 @@ function App() {
   },[user,pantalla]);
   async function cerrarSesion() {
     if (!permitirSalida()) return;
-    try { await api('/auth/salir', { method: 'POST' }); setSesion(null); setUser(null); }
+    try { await api('/auth/salir', { method: 'POST' }); setSesion(null); setUser(null); setPantalla('inicio'); setVistaInicio('resumen'); }
     catch (err) { setError(err.message); }
   }
   const [eliminando, setEliminando] = useState(false);
@@ -849,6 +943,26 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
       setVisor(prev=>prev?.id===doc.id ? null : prev);
       setAviso(r.mensaje); await recargar();
     } catch(e) {setError(e.message);} finally {setEliminando(false);}
+  }
+  async function eliminarDuplicado(doc, existente) {
+    const nombre = existente?.nombre || existente?.ficha?.asunto || 'el documento ya archivado';
+    if (eliminando || !window.confirm(`¿Eliminar este PDF como duplicado de «${nombre}»?
+Irá a la papelera (el administrador puede restaurarlo) y se abrirá el siguiente documento por revisar.`)) return;
+    setEliminando(true); setError('');
+    try {
+      const motivo = 'Duplicado de ' + nombre + (existente?.id ? ' (' + existente.id.slice(0, 10) + ')' : '');
+      await api('/documentos/' + doc.id + '?' + new URLSearchParams({ motivo: motivo.slice(0, 300) }), { method: 'DELETE' });
+      archivadasSesion.current.add(doc.id);
+      const restantes = pendientes.filter(item => item.id !== doc.id);
+      setPendientes(restantes);
+      setVisor(prev => prev?.id === doc.id ? null : prev);
+      if (restantes[0]) {
+        setRevision(restantes[0]);
+        requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+      } else { setRevision(null); navegar('carga'); }
+      setAviso(`Duplicado eliminado (enviado a la papelera). ${restantes.length ? `Continúa con el siguiente: ${restantes.length === 1 ? 'queda' : 'quedan'} ${plural(restantes.length, 'documento')} por revisar.` : 'No quedan documentos por revisar.'}`);
+      recargar().catch(() => {});
+    } catch (e) { setError(e.message); } finally { setEliminando(false); }
   }
   async function recargar() {
     const [aprobados, porRevisar] = await Promise.all([
@@ -933,6 +1047,7 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
     await consultar(criterios);
   }
   async function consultar(criterios, pagina = 1) {
+    if (criterios.q?.trim() && pagina === 1) guardarReciente(criterios.q.trim());
     consultaActual.current?.abort();
     setVersionBusqueda(version => version + 1);
     setError('');
@@ -950,6 +1065,17 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
     } finally {
       if (!controlador.signal.aborted) setBuscando(false);
     }
+  }
+  function guardarReciente(texto) {
+    setRecientes(actuales => {
+      const lista = [texto, ...actuales.filter(r => r.toLowerCase() !== texto.toLowerCase())].slice(0, 6);
+      try { localStorage.setItem('archivo-busquedas-recientes:' + (user?.uid || ''), JSON.stringify(lista)); } catch { /* sin almacenamiento */ }
+      return lista;
+    });
+  }
+  function olvidarRecientes() {
+    setRecientes([]);
+    try { localStorage.removeItem('archivo-busquedas-recientes:' + (user?.uid || '')); } catch { /* sin almacenamiento */ }
   }
   function limpiarBusqueda() {
     consultaActual.current?.abort();
@@ -1113,7 +1239,7 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
     setAviso((doc.estado === 'aprobado' ? 'Ficha corregida: ' : 'Documento archivado como ') + guardado.nombre +
       (siguienteIncompleta ? `. Continúa con la siguiente: ${quedanIncompletas === 1 ? 'queda' : 'quedan'} ${plural(quedanIncompletas, 'ficha incompleta', 'fichas incompletas')}.` :
         doc.enColaIncompletas ? '. No quedan fichas incompletas por completar.' :
-        siguiente ? `. Continúa con el siguiente: quedan ${plural(restantes.length, 'documento')} por revisar.` :
+        siguiente ? `. Continúa con el siguiente: ${restantes.length === 1 ? 'queda' : 'quedan'} ${plural(restantes.length, 'documento')} por revisar.` :
         doc.estado !== 'aprobado' ? '. No quedan documentos por revisar.' : ''));
     setLote(prev => prev.map(item => item.documento?.id === guardado.id ? { ...item, documento: guardado } : item));
     // El listado se actualiza en segundo plano: el botón queda libre en cuanto se archiva la ficha.
@@ -1172,7 +1298,8 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
     <a className="saltar-contenido" href="#contenido-principal">Ir al contenido</a>
     {user !== null && <header className="cabecera"><div className="fila"><div className="identidad"><div className="logo-institucional"><img className="logo-municipal" src="/logo-tamburco.png?v=original" width="66" height="74" alt="Escudo de la Municipalidad Distrital de Tamburco" decoding="async" /></div><div className="identidad-texto"><strong>Gerencia Municipal</strong><p>Municipalidad Distrital de Tamburco</p></div></div>
       <span className="cabecera-archivo"><Icono nombre="folder_copy" />Archivo digital</span>
-      {user && <div className="usuario-chip" title={user.correo || ''}><span className="avatar" aria-hidden="true">{iniciales(user.nombre)}</span><span className="usuario-datos"><strong>{user.nombre || 'Mi cuenta'}</strong><small>{ROLES[user.rol]?.nombre || 'Personal de Gerencia'}</small></span></div>}
+      {sesion && <Notificaciones api={api} usuario={user.uid} navegar={destino => navegar(destino === 'gestion' && user.rol !== 'admin' ? 'inicio' : destino)} />}
+      {user && <button type="button" className="usuario-chip" title={(user.correo || '') + ' · Ver mi perfil'} onClick={() => sesion && navegar('perfil')} aria-current={pantalla === 'perfil' ? 'page' : undefined}><span className="avatar" aria-hidden="true">{iniciales(user.nombre)}</span><span className="usuario-datos"><strong>{user.nombre || 'Mi cuenta'}</strong><small>{ROLES[user.rol]?.nombre || 'Personal de Gerencia'}</small></span></button>}
       {user && <button className="boton-salir" onClick={cerrarSesion}><Icono nombre="logout" /><span>Cerrar sesión</span></button>}</div></header>}
     <div className={sesion ? 'espacio-gerencia' : undefined}>
     {sesion && <nav className="menu-gerencia" aria-label="Secciones del archivo">
@@ -1186,6 +1313,7 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
       </button>)}
       {user.rol === 'admin' && <button aria-current={pantalla === 'gestion' ? 'page' : undefined} onClick={() => navegar('gestion')} aria-label="Administración" title={DESCRIPCION_PANTALLA.gestion}><Icono nombre="settings" /><span className="menu-texto">Administración<small>{DESCRIPCION_PANTALLA.gestion}</small></span></button>}
       <div className="menu-pie"><span className="avatar" aria-hidden="true">{iniciales(user.nombre)}</span><span>{user.nombre || 'Mi cuenta'}<small>{ROLES[user.rol]?.nombre || 'Personal de Gerencia'}</small>
+        <button type="button" className="cambiar-clave" onClick={() => navegar('perfil')} aria-current={pantalla === 'perfil' ? 'page' : undefined}><Icono nombre="account_circle" />Mi perfil</button>
         <button type="button" className="cambiar-clave" onClick={() => setCambiandoClave(true)}><Icono nombre="key" />Cambiar contraseña</button></span></div>
     </nav>}
     <main id="contenido-principal" tabIndex={-1} data-pantalla={user ? pantalla : undefined} className={user === null ? "pantalla-acceso" : "marco" + (pantalla === "inicio" ? " inicio-compacto" : "")}>
@@ -1272,6 +1400,9 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
             <label>Número, persona, asunto o texto<input type="search" maxLength={200} placeholder="Ej. 001-2024 o Juan Pérez" value={filtros.q} onChange={e => setFiltros({ ...filtros, q: e.target.value })} /></label>
             <button className="primario" disabled={buscando}><Icono nombre="search" /> Buscar</button>
           </div>
+          {recientes.length > 0 && <div className="busquedas-recientes" aria-label="Búsquedas recientes"><small><Icono nombre="history" />Recientes:</small>
+            {recientes.map(r => <button type="button" key={r} className="chip-reciente" onClick={() => { const c = { ...filtros, q: r }; setFiltros(c); consultar(c); }}>{r}</button>)}
+            <button type="button" className="enlace" onClick={olvidarRecientes}>Borrar</button></div>}
           <div className="filtros-rapidos">
             {[['anio', 'Año', anios], ['tipo', 'Tipo documental', tipos], ['movimiento', 'Movimiento', movimientos]].map(([key, label, values]) =>
               <label key={key}>{label}<select value={filtros[key]} onChange={e => setFiltros({ ...filtros, [key]: e.target.value })}>
@@ -1304,7 +1435,7 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
           </details>
         </form>
         {buscando ? <p role="status">Buscando documentos…</p> :
-          <ResultadosBusqueda key={versionBusqueda} docs={resultados?.items ?? docs} servidor={resultados?.items ? resultados : null} alPagina={pagina=>consultar(filtros,pagina)} ocupado={buscando} abrir={setVisor} carpeta={abrirCarpeta} />}
+          <ResultadosBusqueda key={versionBusqueda} docs={resultados?.items ?? docs} servidor={resultados?.items ? resultados : null} alPagina={pagina=>consultar(filtros,pagina)} ocupado={buscando} abrir={setVisor} carpeta={abrirCarpeta} resaltar={resultados?.items && !filtros.rol ? palabrasResaltables(filtros.q) : null} />}
       </>}
       {sesion && pantalla === 'inicio' && vistaInicio === 'carpetas' && <>
       <div className="herramientas-anios">
@@ -1363,7 +1494,7 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
           {revision.estado === 'pendiente' && pendientes.length > 0 && <p className="progreso-revision" role="status">
             <strong>{revisadosSesion > 0 ? `${plural(revisadosSesion, 'revisado')} en esta sesión · ` : ''}{plural(pendientes.length, 'pendiente')}</strong>
             <progress max={revisadosSesion + pendientes.length} value={revisadosSesion} aria-label="Avance de la revisión" /></p>}
-          <Revision key={revision.id} doc={revision} docs={docs} abrir={setVisor} tipos={tipos} anioMaximo={sesion.anio_maximo} anioMinimo={sesion.anio_minimo} puedeAprobar={puede('aprobar')} puedeEditarNombre={puede('cargar')} guardar={guardar} />
+          <Revision key={revision.id} doc={revision} docs={docs} abrir={setVisor} tipos={tipos} anioMaximo={sesion.anio_maximo} anioMinimo={sesion.anio_minimo} puedeAprobar={puede('aprobar')} puedeEditarNombre={puede('cargar')} guardar={guardar} eliminarDuplicado={eliminarDuplicado} />
         </>}
         <div className="espacio-carga" hidden={Boolean(revision)}>
           {procesando && progresoEnvio.total > 0 && <section className="panel progreso-envio" aria-label="Envío de documentos"><p role="status">Enviando archivos: {progresoEnvio.enviados} de {progresoEnvio.total}. Mantén esta página abierta hasta terminar el envío.</p><progress aria-label="PDF enviados al servidor" max={progresoEnvio.total} value={progresoEnvio.enviados} /></section>}
@@ -1417,12 +1548,14 @@ El registro y el PDF se conservarán para trazabilidad, pero dejará de estar di
         </div>
       </>}
       {sesion && pantalla === 'avance' && <Avance api={api} user={user} />}
+      {sesion && pantalla === 'perfil' && <Perfil api={api} roles={ROLES} iniciales={iniciales} cambiarClave={() => setCambiandoClave(true)}
+        alCambiarNombre={nombre => setUser(u => ({ ...u, nombre }))} abrirDocumento={async id => { try { setVisor(await api('/documentos/' + id)); } catch (e) { setError(e.message); } }} />}
       {sesion && pantalla === 'expedientes' && <Expedientes api={api} user={user} tipos={tipos} anios={anios.filter(a => a <= anioActual)} abrir={async id=>{try{setVisor(await api('/documentos/'+id));}catch(e){setError(e.message);}}} />}
       {sesion && pantalla === 'gestion' && user.rol === 'admin' && <Gestion api={api} user={user} alRestaurar={recargar} />}
       {sesion && pantalla === 'asistente' && <AsistenteArchivo api={api} alAbrir={async(id,pagina)=>{try{const doc=await api('/documentos/'+id);setVisor({...doc,_paginaInicial:pagina});}catch(e){setError(e.message);}}}/>}
     </main>
     </div>
-    {cambiandoClave && <CambiarClave cerrar={() => setCambiandoClave(false)} />}
+    {cambiandoClave && <CambiarClave cerrar={() => { setCambiandoClave(false); window.dispatchEvent(new Event('archivo-actualizado')); }} />}
     {visor && <DocumentoModal key={visor.id} doc={visor} abrir={setVisor} cerrar={() => setVisor(null)} renombrar={visor.estado === 'pendiente' ? puede('cargar') : puede('aprobar')} alRenombrar={async doc => {setVisor(doc);await recargar();}} editar={puede('aprobar') ? doc => {setVisor(null);setRevision(doc);navegar('carga');} : null} />}
   </>;
 }

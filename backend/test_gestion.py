@@ -1271,6 +1271,72 @@ class GestionTest(unittest.TestCase):
             self.assertEqual(nuevo.post('/api/auth/ingresar',json={'correo':'registro@prueba.local','clave':'OtraClaveSegura77'}).status_code,200)
         self.assertEqual(c.post('/api/auth/clave',json={'actual':'OtraClaveSegura77','nueva':'ClaveParaPrueba99'}).status_code,200)
 
+    def test_32c_estadisticas_notificaciones_y_perfil(self):
+        import zipfile, io as _io
+        doc=self.cargar('estadistica'); self.assertIn(self.aprobar(doc).status_code,(200,409))  # 409: ya hay una Carta 019-2024 de otra prueba
+        datos=self.clientes['consulta'].get('/api/panel/estadisticas').json()
+        self.assertGreaterEqual(datos['total'],1)
+        self.assertTrue(any(t['tipo']=='Carta' and t['emitidos']>=1 for t in datos['por_tipo']))
+        self.assertTrue(any(a['anio']==2024 for a in datos['por_anio']))
+        del_anio=self.clientes['consulta'].get('/api/panel/estadisticas?anio=2024').json()
+        self.assertEqual(len(del_anio['por_mes']),12)
+        self.assertGreaterEqual(del_anio['por_mes'][0]['cantidad'],1)  # fecha 2024-01-26
+        # Exportar: solo admin y revisor; el Excel es un .xlsx válido con el total.
+        self.assertEqual(self.clientes['consulta'].get('/api/panel/estadisticas/excel').status_code,403)
+        r=self.clientes['revisor'].get('/api/panel/estadisticas/excel?anio=2024')
+        self.assertEqual(r.status_code,200,r.text)
+        hoja=zipfile.ZipFile(_io.BytesIO(r.content)).read('xl/worksheets/sheet1.xml').decode()
+        self.assertIn('TOTAL',hoja); self.assertIn('Enero',hoja)
+        # Notificaciones según el rol: el admin ve respaldos; todos, el aviso del código de recuperación.
+        avisos=self.clientes['admin'].get('/api/panel/notificaciones').json()['items']
+        self.assertTrue(any(a['id']=='sin-codigo-recuperacion' for a in avisos))
+        self.assertTrue(all({'id','titulo','nivel','destino'}<=set(a) for a in avisos))
+        consulta=self.clientes['consulta'].get('/api/panel/notificaciones').json()['items']
+        self.assertFalse(any(a['destino']=='gestion' for a in consulta))
+        # Perfil: datos propios, actividad, cambio de nombre y cierre de otras sesiones.
+        c=self.clientes['revisor']
+        perfil=c.get('/api/auth/perfil').json()
+        self.assertEqual(perfil['correo'],'revisor@prueba.local')
+        self.assertTrue(any(a['accion']=='inicio_sesion' for a in perfil['actividad']))
+        self.assertEqual(c.patch('/api/auth/perfil',json={'nombre':' '}).status_code,422)
+        self.assertEqual(c.patch('/api/auth/perfil',json={'nombre':'Revisora Principal','rol':'admin'}).status_code,422)
+        self.assertEqual(c.patch('/api/auth/perfil',json={'nombre':'Revisora Principal'}).json()['nombre'],'Revisora Principal')
+        self.assertEqual(c.get('/api/auth/usuario').json()['rol'],'revisor')
+        with TestClient(sistema.app, headers=ORIGEN) as otro:
+            otro.post('/api/auth/ingresar',json={'correo':'revisor@prueba.local','clave':'ClaveParaPrueba99'})
+            self.assertGreaterEqual(c.get('/api/auth/perfil').json()['otras_sesiones'],1)
+            self.assertEqual(c.post('/api/auth/cerrar-otras').status_code,200)
+            self.assertEqual(otro.get('/api/auth/usuario').status_code,401)
+        self.assertEqual(c.get('/api/auth/perfil').json()['otras_sesiones'],0)
+        c.patch('/api/auth/perfil',json={'nombre':'revisor'})
+
+    def test_32b_recuperar_contrasena_con_codigo(self):
+        c=self.clientes['registro']
+        self.assertFalse(c.get('/api/auth/codigo-recuperacion').json()['tiene'])
+        # Generarlo pide la contraseña actual: una sesión abierta olvidada no basta.
+        self.assertEqual(c.post('/api/auth/codigo-recuperacion',json={'actual':'Equivocada123'}).status_code,403)
+        r=c.post('/api/auth/codigo-recuperacion',json={'actual':'ClaveParaPrueba99'})
+        self.assertEqual(r.status_code,200,r.text)
+        codigo=r.json()['codigo']
+        self.assertRegex(codigo,r'^[A-Z2-9]{5}(-[A-Z2-9]{5}){3}$')
+        self.assertTrue(c.get('/api/auth/codigo-recuperacion').json()['tiene'])
+        with TestClient(sistema.app, headers=ORIGEN) as anonimo:
+            malo={'correo':'registro@prueba.local','codigo':'AAAAA-BBBBB-CCCCC-DDDDD','nueva':'RecuperadaSegura55'}
+            self.assertEqual(anonimo.post('/api/auth/recuperar',json=malo).status_code,403)
+            otro={**malo,'correo':'nadie@prueba.local'}
+            self.assertEqual(anonimo.post('/api/auth/recuperar',json=otro).json()['detail'],anonimo.post('/api/auth/recuperar',json=malo).json()['detail'])
+            debil={**malo,'codigo':codigo,'nueva':'abcdefghijkl'}
+            self.assertEqual(anonimo.post('/api/auth/recuperar',json=debil).status_code,422)
+            # Minúsculas y sin guiones también vale; cierra todas las sesiones y el código se gasta.
+            bueno={**malo,'codigo':codigo.lower().replace('-',' ')}
+            r=anonimo.post('/api/auth/recuperar',json=bueno)
+            self.assertEqual(r.status_code,200,r.text)
+            self.assertEqual(c.get('/api/auth/usuario').status_code,401)
+            self.assertEqual(anonimo.post('/api/auth/recuperar',json=bueno).status_code,403)
+            self.assertEqual(anonimo.post('/api/auth/ingresar',json={'correo':'registro@prueba.local','clave':'RecuperadaSegura55'}).status_code,200)
+            self.assertEqual(anonimo.post('/api/auth/clave',json={'actual':'RecuperadaSegura55','nueva':'ClaveParaPrueba99'}).status_code,200)
+        self.assertEqual(c.post('/api/auth/ingresar',json={'correo':'registro@prueba.local','clave':'ClaveParaPrueba99'}).status_code,200)
+
     def test_33_fichas_incompletas_y_fechas_del_numero(self):
         from lectura import completar_desde_archivo, extraer_intervinientes
         doc=self.cargar('incompleta-033')

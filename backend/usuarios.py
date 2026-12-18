@@ -214,3 +214,169 @@ def cambiar_clave(datos: CambioClave, request: Request, usuario: Annotated[dict,
         sql.execute('DELETE FROM intentos_acceso WHERE id=%s', (limite,))
         auditar(sql, usuario['uid'], 'cambiar_clave_propia', 'usuarios', usuario['uid'])
     return {'mensaje': 'Contraseña cambiada. Se cerraron tus sesiones en otros equipos.'}
+
+
+# --- Recuperación de contraseña sin el administrador -------------------------------------------------
+# Cada persona genera (con su contraseña actual) un código de un solo uso y lo guarda en papel o en su
+# teléfono. Si un día olvida la contraseña, con su correo y ese código pone una nueva desde el inicio.
+# Solo se guarda la derivación del código, como con las contraseñas.
+ALFABETO_CODIGO = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'  # sin 0/O ni 1/I/L, que se confunden al copiarlo
+
+
+def normalizar_codigo(codigo):
+    return re.sub(r'[\s-]', '', str(codigo or '')).upper()
+
+
+def nuevo_codigo():
+    letras = ''.join(secrets.choice(ALFABETO_CODIGO) for _ in range(20))  # 100 bits
+    return '-'.join(letras[i:i + 5] for i in range(0, 20, 5))
+
+
+class ConfirmarClave(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    actual: str = Field(min_length=1, max_length=256)
+
+
+@router.get('/codigo-recuperacion')
+def estado_codigo(usuario: Annotated[dict, Depends(identidad)]):
+    with conexion() as sql:
+        sql.execute('SELECT creado FROM codigos_recuperacion WHERE usuario_id=%s', (usuario['uid'],))
+        fila = sql.fetchone()
+    return {'tiene': bool(fila), 'creado': fila['creado'].isoformat() if fila else None}
+
+
+@router.post('/codigo-recuperacion')
+def generar_codigo(datos: ConfirmarClave, request: Request, usuario: Annotated[dict, Depends(identidad)]):
+    """Genera el código (reemplaza al anterior). Pide la contraseña actual: una sesión abierta olvidada
+    no basta para apropiarse de la cuenta. El código se muestra esta única vez."""
+    limite = clave_limite(request, 'cambio-clave', usuario['uid'])
+    limitar(limite, 5)
+    with conexion() as sql:
+        sql.execute('SELECT clave FROM usuarios WHERE id=%s', (usuario['uid'],))
+        guardada = sql.fetchone()['clave']
+    if not verificar_clave(datos.actual, guardada):
+        raise HTTPException(403, 'La contraseña actual no es correcta.')
+    codigo = nuevo_codigo()
+    with conexion() as sql:
+        sql.execute('REPLACE INTO codigos_recuperacion (usuario_id,codigo,creado) VALUES (%s,%s,UTC_TIMESTAMP())',
+                    (usuario['uid'], hash_clave(normalizar_codigo(codigo))))
+        sql.execute('DELETE FROM intentos_acceso WHERE id=%s', (limite,))
+        auditar(sql, usuario['uid'], 'generar_codigo_recuperacion', 'usuarios', usuario['uid'])
+    return {'codigo': codigo, 'mensaje': 'Guarda este código en un lugar seguro. Solo se muestra esta vez.'}
+
+
+class Recuperacion(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    correo: str = Field(min_length=3, max_length=254)
+    codigo: str = Field(min_length=1, max_length=64)
+    nueva: str = Field(min_length=CLAVE_MINIMA, max_length=256)
+
+    @field_validator('correo')
+    @classmethod
+    def correo_valido(cls, valor):
+        return Credenciales.correo_valido(valor)
+
+
+@router.post('/recuperar')
+def recuperar_clave(datos: Recuperacion, request: Request):
+    """Pone una contraseña nueva con el código de recuperación. El código se gasta y se cierran
+    todas las sesiones de la cuenta. El mismo error para correo o código equivocados."""
+    limite = clave_limite(request, 'recuperar', datos.correo)
+    limitar(limite, 5)
+    limitar(clave_limite(request, 'recuperar-red'), 100)
+    with conexion() as sql:
+        sql.execute('SELECT u.id,u.nombre,u.correo,u.activo,r.codigo FROM usuarios u '
+                    'LEFT JOIN codigos_recuperacion r ON r.usuario_id=u.id WHERE u.correo=%s', (datos.correo,))
+        cuenta = sql.fetchone()
+    ficticia = 'pbkdf2_sha256$600000$' + '0' * 32 + '$' + '0' * 64
+    valido = verificar_clave(normalizar_codigo(datos.codigo), (cuenta or {}).get('codigo') or ficticia)
+    if not cuenta or not cuenta['codigo'] or not valido or not cuenta['activo']:
+        raise HTTPException(403, 'El correo o el código de recuperación no son correctos.')
+    try:
+        validar_clave(datos.nueva, cuenta['nombre'], cuenta['correo'])
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    with conexion() as sql:
+        sql.execute('DELETE FROM codigos_recuperacion WHERE usuario_id=%s AND codigo=%s', (cuenta['id'], cuenta['codigo']))
+        if not sql.rowcount:
+            raise HTTPException(403, 'El correo o el código de recuperación no son correctos.')  # ya usado
+        sql.execute('UPDATE usuarios SET clave=%s WHERE id=%s', (hash_clave(datos.nueva), cuenta['id']))
+        sql.execute('DELETE FROM sesiones WHERE usuario_id=%s', (cuenta['id'],))
+        sql.execute('DELETE FROM intentos_acceso WHERE id=%s', (limite,))
+        auditar(sql, cuenta['id'], 'recuperar_clave_con_codigo', 'usuarios', cuenta['id'])
+    return {'mensaje': 'Listo: tu contraseña fue cambiada. Ya puedes ingresar con la nueva. '
+                       'Ese código ya no sirve: genera otro desde «Cambiar contraseña».'}
+
+
+# --- Mi perfil ---------------------------------------------------------------------------------------
+NOMBRES_ACCION = {
+    'inicio_sesion': 'Inició sesión', 'cierre_sesion': 'Cerró sesión', 'cambiar_clave_propia': 'Cambió su contraseña',
+    'generar_codigo_recuperacion': 'Generó un código de recuperación', 'recuperar_clave_con_codigo': 'Recuperó su contraseña con el código',
+    'editar_perfil': 'Actualizó su perfil', 'cerrar_otras_sesiones': 'Cerró sus sesiones en otros equipos',
+    'aprobar': 'Aprobó un documento', 'corregir': 'Corrigió una ficha', 'renombrar': 'Renombró un documento',
+    'cargar': 'Cargó un documento', 'eliminar_pendiente': 'Envió un documento a la papelera',
+}
+
+
+class Perfil(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    nombre: str = Field(min_length=2, max_length=120)
+
+    @field_validator('nombre')
+    @classmethod
+    def nombre_valido(cls, valor):
+        return Registro.nombre_valido(valor)
+
+
+@router.get('/perfil')
+def ver_perfil(usuario: Annotated[dict, Depends(identidad)], request: Request):
+    uid = usuario['uid']
+    token = hashlib.sha256(request.cookies.get(COOKIE, '').encode()).hexdigest()
+    with conexion() as sql:
+        # auditoria, usuarios y revisiones guardan la hora local del servidor (CURRENT_TIMESTAMP): se pasa a UTC.
+        sql.execute('SELECT creado,TIMESTAMPDIFF(SECOND,UTC_TIMESTAMP(),NOW()) desfase FROM usuarios WHERE id=%s', (uid,))
+        fila = sql.fetchone()
+        desfase = timedelta(seconds=fila['desfase'])
+        creado = fila['creado'] - desfase if fila['creado'] else None
+        sql.execute('SELECT COUNT(*) n,SUM(token_hash=%s) esta FROM sesiones WHERE usuario_id=%s AND vence>UTC_TIMESTAMP()', (token, uid))
+        sesiones = sql.fetchone()
+        sql.execute('SELECT COUNT(*) n FROM documento_metricas WHERE creado_por=%s', (uid,))
+        cargados = sql.fetchone()['n']
+        sql.execute("SELECT accion,COUNT(*) n FROM revisiones_documento WHERE usuario_id=%s GROUP BY accion", (uid,))
+        revisiones = {f['accion']: f['n'] for f in sql.fetchall()}
+        sql.execute("SELECT COUNT(*) n FROM revisiones_documento WHERE usuario_id=%s AND accion='aprobacion' "
+                    "AND creado>=NOW()-INTERVAL 30 DAY", (uid,))
+        aprobados_mes = sql.fetchone()['n']
+        sql.execute('SELECT creado FROM codigos_recuperacion WHERE usuario_id=%s', (uid,))
+        codigo = sql.fetchone()
+        sql.execute("SELECT creado FROM auditoria WHERE usuario_id=%s AND accion='inicio_sesion' ORDER BY id DESC LIMIT 1 OFFSET 1", (uid,))
+        anterior = sql.fetchone()
+        sql.execute('SELECT a.accion,a.entidad,a.creado,a.documento_id,d.nombre FROM auditoria a '
+                    'LEFT JOIN documentos d ON d.id=a.documento_id WHERE a.usuario_id=%s ORDER BY a.id DESC LIMIT 25', (uid,))
+        actividad = [{'accion': f['accion'], 'texto': NOMBRES_ACCION.get(f['accion'], f['accion'].replace('_', ' ').capitalize()),
+                      'fecha': (f['creado'] - desfase).isoformat() + 'Z', 'documento_id': f['documento_id'], 'documento': f['nombre']}
+                     for f in sql.fetchall()]
+    return {**usuario, 'creado': creado.isoformat() + 'Z' if creado else None,
+            'sesiones': int(sesiones['n'] or 0), 'otras_sesiones': max(0, int(sesiones['n'] or 0) - int(sesiones['esta'] or 0)),
+            'ultimo_ingreso_anterior': (anterior['creado'] - desfase).isoformat() + 'Z' if anterior else None,
+            'cifras': {'cargados': cargados, 'aprobados': revisiones.get('aprobacion', 0), 'corregidos': revisiones.get('correccion', 0),
+                       'aprobados_30_dias': aprobados_mes},
+            'codigo_recuperacion': codigo['creado'].isoformat() + 'Z' if codigo else None, 'actividad': actividad}
+
+
+@router.patch('/perfil')
+def editar_perfil(datos: Perfil, usuario: Annotated[dict, Depends(identidad)]):
+    with conexion() as sql:
+        sql.execute('UPDATE usuarios SET nombre=%s WHERE id=%s', (datos.nombre, usuario['uid']))
+        auditar(sql, usuario['uid'], 'editar_perfil', 'usuarios', usuario['uid'], {'anterior': usuario['nombre'], 'nuevo': datos.nombre})
+    return {**usuario, 'nombre': datos.nombre, 'mensaje': 'Tu nombre se actualizó.'}
+
+
+@router.post('/cerrar-otras')
+def cerrar_otras_sesiones(request: Request, usuario: Annotated[dict, Depends(identidad)]):
+    token = hashlib.sha256(request.cookies.get(COOKIE, '').encode()).hexdigest()
+    with conexion() as sql:
+        sql.execute('DELETE FROM sesiones WHERE usuario_id=%s AND token_hash<>%s', (usuario['uid'], token))
+        cerradas = sql.rowcount
+        auditar(sql, usuario['uid'], 'cerrar_otras_sesiones', 'usuarios', usuario['uid'], {'cerradas': cerradas})
+    return {'mensaje': 'Se cerró la sesión en los demás equipos.' if cerradas else 'No había sesiones abiertas en otros equipos.'}

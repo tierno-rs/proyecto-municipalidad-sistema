@@ -967,9 +967,15 @@ def completar_orden_siga(ficha, evidencia, paginas, numero_archivo=None):
         ficha['numero'] = str(int(re.sub(r'\D', '', numero_archivo) or 0)).zfill(4)
         evidencia['numero'] = {'origen': 'Nombre del PDF', 'linea': numero_archivo}
     impreso = None if anexo else re.search(r'ORDEN\s+DE\s+\S+\s+N\W{0,4}\s*\|?\s*(\d{4,8})', texto, re.I)
-    if impreso and ficha.get('numero') and int(impreso[1]) != int(re.sub(r'\D', '', ficha['numero']) or 0):
+    if not impreso and not anexo and (recuadro := re.search(r'ORDEN\s+DE\s+\S+\s+N\W{0,4}\s*\|?\s*_?([oO0]{1,4}\d{3,7})\b', texto, re.I)):
+        impreso = recuadro  # «N*[_oo01074 |]»: los ceros del recuadro leídos como «o»
+    # El recuadro del SIGA tiene siete cifras: «00000107» (ocho) es una lectura con una cifra perdida o de más.
+    if impreso and not ficha.get('numero') and len(impreso[1]) == 7 and int(impreso[1].lower().replace('o', '0')):
+        ficha['numero'] = str(int(impreso[1].lower().replace('o', '0'))).zfill(4)
+        evidencia['numero'] = {'pagina': 1, 'linea': impreso[0].strip(), 'origen': 'Número impreso en el recuadro de la orden'}
+    if impreso and ficha.get('numero') and int(impreso[1].lower().replace('o', '0')) != int(re.sub(r'\D', '', ficha['numero']) or 0):
         # Como en las cartas, vale el número impreso y la diferencia queda para revisar.
-        ficha['numero'] = str(int(impreso[1])).zfill(4)
+        ficha['numero'] = str(int(impreso[1].lower().replace('o', '0'))).zfill(4)
         evidencia['numero'] = {'requiere_revision': True, 'pagina': 1, 'linea': impreso[0],
                                'origen': 'Número impreso en la orden',
                                'motivo': 'El nombre del archivo y la lectura del PDF no coinciden; verifica el original.'}
@@ -983,6 +989,14 @@ def completar_orden_siga(ficha, evidencia, paginas, numero_archivo=None):
                 or re.search(r'Casillas Fecha de la orden: (\d{2})/(\d{2})/((?:19|20)\d{2})', texto)
                 or re.search(r'(\d{1,2})\s*[|\]\[\s]\s*(\d{1,2})\s*[|\]\[\s]\s*((?:19|20)\d{2})', zona)
                 or re.search(r'^\W*Fecha\s*[:;]\s*(\d{1,2})/(\d{1,2})/((?:19|20)\d{2})', texto, re.I | re.M))
+    if not casillas and impreso:
+        # Sin la cabecera «Día Mes Año» leída: las casillas con dos barras junto al título («[os | 06 | 2025»).
+        # El OCR lee el 0 como «o» y el 5 como «s»: solo se corrige el día, de dos caracteres.
+        cerca = texto[impreso.end():impreso.end() + 260]
+        if (barras := re.search(r'([0-9oOsSlIzZ]{1,2})\s*\|\s*(\d{1,2})\s*\|\s*((?:19|20)\d{2})\b', cerca)):
+            dia = barras[1].lower().translate(DIGITOS_OCR)
+            if dia.isdigit():
+                casillas = [barras[0], dia, barras[2], barras[3]]
     if not ficha.get('fecha') and casillas:
         try:
             fecha = date(int(casillas[3]), int(casillas[2]), int(casillas[1]))
@@ -1093,6 +1107,11 @@ def titulo_con_numero_suelto(ficha, evidencia, paginas, original=''):
         evidencia.pop('titulo_documento', None)
 
 
+# «Versión 25.01.00.U1.MCMN ORDEN DE SERVICIO N* | 0000481»: el título del SIGA comparte la línea con la versión.
+# El número va en un recuadro que el OCR a veces no lee («ORDEN DE SERVICIO NO»): basta el título con su «N°».
+ORDEN_SIGA = re.compile(r'(?:^|MCMN|Versi[oó]n\b[^\n]{0,40}?)[ \t]*(ORDEN\s+DE\s+(?:SERVICIO|COMPRA))(?:\s*-\s*GU[IÍ]A\s+DE\s+INTERNAMIENTO)?\s+N(?:[°º*?oO92]|\W|$)', re.I | re.M)
+
+
 def completar_documento_especial(ficha, evidencia, paginas):
     """Contratos, certificados domiciliarios y términos de referencia: no llevan las etiquetas
     PARA/DE/ASUNTO de las cartas, así que sus datos salen de frases fijas del propio documento."""
@@ -1105,7 +1124,9 @@ def completar_documento_especial(ficha, evidencia, paginas):
         evidencia.pop('titulo_documento')
     tipo = normalizar(str(ficha.get('tipo') or ''))
     if (not tipo or tipo.startswith('termino de referencia')) and (
-            encabezado := re.search(r'^\W*(T[EÉ]RMINOS?\s+DE\s+REFERENCIA\b[^\n]*)', primera[:1500], re.I | re.M)):
+            not ORDEN_SIGA.search(primera[:1500]) and
+            # «SE ADJUNTA: *TERMINOS DE REFERENCIA»: una viñeta de la lista de adjuntos no es el título.
+            (encabezado := re.search(r'^[ \t"“\'.]*(T[EÉ]RMINOS?\s+DE\s+REFERENCIA\b[^\n]*)', primera[:1500], re.I | re.M))):
         ficha['tipo'], tipo = 'Término de referencia', 'termino de referencia'
         evidencia['tipo'] = {'pagina': 1, 'linea': encabezado[1].strip()[:300], 'origen': 'Título del documento'}
         evidencia.pop('titulo_documento', None)  # el nombre sale del tipo y la meta: el título es igual en todos los TDR
@@ -1501,7 +1522,7 @@ def completar_desde_archivo(ficha, evidencia, original, origen, paginas=(), perm
                 ficha[campo] = sugerencia[campo]
                 evidencia[campo] = {'origen': f'Título del documento y nombre del PDF (se había leído «{leido}», un documento citado)', 'linea': original}
     if paginas and (normalizar(str(ficha.get('tipo') or '')).startswith(('orden de servicio', 'orden de compra', 'pedido de'))
-                    or es_documento_siga(paginas)):
+                    or es_documento_siga(paginas) or ORDEN_SIGA.search(paginas[0][:400])):
         completar_orden_siga(ficha, evidencia, paginas, sugerencia.get('numero'))
     for campo in ("tipo", "numero", "anio", "siglas"):
         if campo == 'numero' and evidencia.get('numero', {}).get('formulario'):
@@ -1584,8 +1605,27 @@ def completar_desde_archivo(ficha, evidencia, original, origen, paginas=(), perm
             pass
     titulo_con_numero_suelto(ficha, evidencia, paginas, original)
     completar_documento_especial(ficha, evidencia, paginas)
-    if paginas and not ficha.get('tipo') and es_documento_siga(paginas) \
-            and (clase := re.search(r'^[ \t]*(PEDIDO\s+DE\s+(?:SERVICIO|COMPRA)|ORDEN\s+DE\s+(?:SERVICIO|COMPRA))\b', paginas[0][:1500], re.I | re.M)):
+    if paginas and ficha.get('tipo') in ('Carta', 'Término de referencia') \
+            and (es_documento_siga(paginas) or re.search(r'D[ií1]a\W{0,4}\s*m[e3]s\W{0,4}\s*A[ñn]o', paginas[0][:800], re.I)) \
+            and (titulo := re.search(r'(ORDEN\s+DE\s+(?:SERVICIO|COMPRA))(?:\s*-\s*GU[IÍ]A\s+DE\s+INTERNAMIENTO)?\s+N(?:[°º*?oO92]|\W|$)',
+                                     paginas[0][:800], re.I | re.M)):
+        # Formato del SIGA con «ORDEN DE SERVICIO N° …» en la cabecera: es la orden, aunque arriba se haya leído
+        # el código de la carta que la remite («CARTA N° 0251-2025-MDT-GM») o «TÉRMINOS DE REFERENCIA» adjuntos.
+        leido = f"{ficha['tipo']} {ficha.get('numero') or ''}".strip()
+        ficha['tipo'] = ' '.join(titulo[1].split()).capitalize()
+        evidencia['tipo'] = {'pagina': 1, 'linea': titulo[0].strip(), 'origen': f'Título del formato del SIGA (se había leído «{leido}»)'}
+        ficha.pop('siglas', None); evidencia.pop('siglas', None)
+        impreso = re.search(r'ORDEN\s+DE\s+\S+[^\n]{0,40}?\s+N\W{0,4}\s*\|?\s*(\d{4,8})', paginas[0][:800], re.I)
+        if impreso and int(impreso[1]):
+            ficha['numero'] = str(int(impreso[1])).zfill(4)
+            evidencia['numero'] = {'pagina': 1, 'linea': impreso[0].strip(), 'origen': 'Número impreso en el recuadro de la orden'}
+        elif evidencia.get('numero', {}).get('origen') != 'Número impreso en el recuadro de la orden':
+            ficha.pop('numero', None); evidencia.pop('numero', None)
+    if paginas and not ficha.get('tipo') and (es_documento_siga(paginas) or ORDEN_SIGA.search(paginas[0][:400])) \
+            and (clase := re.search(r'^[ \t]*(PEDIDO\s+DE\s+(?:SERVICIO|COMPRA)|ORDEN\s+DE\s+(?:SERVICIO|COMPRA))\b', paginas[0][:1500], re.I | re.M)
+                 or ORDEN_SIGA.search(paginas[0][:1500])
+                 or (es_documento_siga(paginas) and re.search(
+                     r'(ORDEN\s+DE\s+(?:SERVICIO|COMPRA))(?:\s*-\s*GU[IÍ]A\s+DE\s+INTERNAMIENTO)?\s+N(?:[°º*?oO92]|\W|$)', paginas[0][:800], re.I | re.M))):
         ficha['tipo'] = ' '.join(clase[1].split()).capitalize()
         evidencia['tipo'] = {'pagina': 1, 'linea': clase[0].strip(), 'origen': 'Título del formato del SIGA'}
     completar_por_titulo(ficha, evidencia, original, paginas)
@@ -2839,12 +2879,69 @@ def fecha_cierre_certificado(pil, tesseract, tiempo=15):
     return None, ''
 
 
-def completar_numero_junto_al_titulo(ficha, evidencia, obtener_pdf):
-    """Certificado sin número o sin fecha: los busca en la imagen (esquina del título y línea del cierre).
+def recuadros_orden_siga(pil, tesseract, tiempo=15):
+    """Recuadros de la cabecera de una orden del SIGA: «ORDEN DE SERVICIO N° [0000854]» y las casillas
+    «Día | Mes | Año [13 | 10 | 2025]». La lectura de la página entera suele saltarlos por estar enmarcados.
+    Se lee solo la franja superior en varias versiones; vale lo que se repite en al menos dos lecturas y supera
+    a cualquier otra lectura. El N° Exp. SIAF (diez cifras) no se confunde con el de la orden (siete)."""
+    from PIL import Image, ImageOps
+    franja = pil.convert('RGB').crop((int(pil.width * .3), int(pil.height * .02), pil.width, int(pil.height * .17)))
+    gris = ImageOps.autocontrast(ImageOps.grayscale(franja))
+    versiones = [gris, _sin_lineas(gris, max(40, franja.width // 30))]
+    if franja.width < 1800:
+        versiones += [v.resize((v.width * 2, v.height * 2), Image.LANCZOS) for v in versiones]
+    # Las casillas Día/Mes/Año, recortadas solas y ampliadas: sus bordes confunden la lectura de la franja.
+    casillas = ImageOps.autocontrast(ImageOps.grayscale(pil.convert('RGB').crop(
+        (int(pil.width * .72), int(pil.height * .055), int(pil.width * .99), int(pil.height * .16)))))
+    casillas = casillas.resize((casillas.width * 2, casillas.height * 2), Image.LANCZOS)
+    versiones += [casillas, _sin_lineas(casillas, max(40, casillas.width // 12))]
+    # Binarizadas a tres umbrales: separan mejor las cifras finas del borde de las casillas.
+    versiones += [casillas.point(lambda x, u=umbral: 255 if x > u else 0) for umbral in (120, 160, 200)]
+    numeros, fechas, lineas, con_barras = collections.Counter(), collections.Counter(), {}, set()
+    for imagen in versiones:
+        for psm in ('6', '11'):
+            try:
+                texto = _ocr_zona(tesseract, imagen, ['--psm', psm], tiempo)
+            except (subprocess.SubprocessError, OSError):
+                continue
+            for m in re.finditer(r'(?<!\d)(0{2,4}\d{3,5})(?!\d)', texto):
+                if len(m[1]) == 7 and int(m[1]):
+                    numeros[str(int(m[1])).zfill(4)] += 1
+                    lineas.setdefault('n' + str(int(m[1])).zfill(4), m[0])
+            for m in re.finditer(r'(?<!\d)([0-3]?\d)\s*[|\]\[ .]{1,3}\s*([01]?\d)\s*[|\]\[ .]{1,3}\s*(20\d{2})(?!\d)', texto):
+                try:
+                    fecha = date(int(m[3]), int(m[2]), int(m[1])).isoformat()
+                except ValueError:
+                    continue
+                fechas[fecha] += 1
+                lineas.setdefault('f' + fecha, m[0])
+                if re.fullmatch(r'\d+\s*[|\]]\s*\d+\s*[|\]]\s*\d+', m[0]):
+                    con_barras.add(fecha)
+    def ganador(votos, prefijo):
+        if not votos:
+            return None, ''
+        (valor, cuenta), *resto = votos.most_common(2)
+        # Dos lecturas iguales y ninguna mayor en contra; o una sola si no hay ninguna otra lectura (verificar).
+        # Una lectura única vale solo con las dos barras de las casillas («30 | 07 | 2025»); «02 1 2025» no basta.
+        unica = cuenta == 1 and not resto and (prefijo == 'n' or valor in con_barras)
+        return (valor, lineas[prefijo + valor]) if (cuenta >= 2 and (not resto or cuenta > resto[0][1])) or unica else (None, '')
+    numero, fecha = ganador(numeros, 'n'), ganador(fechas, 'f')
+    return numero, fecha, {'numero': numeros.get(numero[0], 0), 'fecha': fechas.get(fecha[0], 0)}
+
+
+def completar_numero_junto_al_titulo(ficha, evidencia, obtener_pdf, paginas=None):
+    """Certificado u orden del SIGA sin número o sin fecha: los busca en la imagen (esquina del título y línea del
+    cierre; recuadros de la orden). Un formato del SIGA cuyo título no salió en el texto se identifica en la imagen.
     True si se intentó leer."""
     import pypdfium2
-    falta = not ficha.get('numero') or not ficha.get('fecha')
-    if not falta or ficha.get('tipo') not in TITULOS_CON_NUMERO_SUELTO or not (tesseract := tesseract_ejecutable()):
+    sin_titulo = bool(paginas) and ficha.get('tipo') in (None, '', 'Carta') and not ficha.get('numero') \
+        and es_documento_siga(paginas) and re.search(r'D[ií1]a\W{0,4}\s*m[e3]s\W{0,4}\s*A[ñn]o', paginas[0][:1200], re.I)
+    orden = normalizar(str(ficha.get('tipo') or '')).startswith(('orden de servicio', 'orden de compra'))
+    # En una orden vale la fecha de sus casillas; otra («Tamburco, 31 de diciembre…» de una nota posterior) se revisa.
+    origen_fecha = str(evidencia.get('fecha', {}).get('origen') or '')
+    fecha_de_casillas = 'SIGA' in origen_fecha or 'Casillas' in origen_fecha
+    falta = not ficha.get('numero') or not ficha.get('fecha') or (orden and not fecha_de_casillas)
+    if not (sin_titulo or (falta and (orden or ficha.get('tipo') in TITULOS_CON_NUMERO_SUELTO))) or not (tesseract := tesseract_ejecutable()):
         return False
     try:
         with PDFIUM_LOCK:
@@ -2852,6 +2949,39 @@ def completar_numero_junto_al_titulo(ficha, evidencia, obtener_pdf):
             pil = pagina.render(scale=min(300 / 72, 3600 / max(pagina.get_size()))).to_pil()
     except (RuntimeError, OSError, pypdfium2.PdfiumError):
         return False
+    if sin_titulo:
+        from PIL import ImageOps
+        franja = ImageOps.autocontrast(ImageOps.grayscale(pil.convert('RGB').crop((int(pil.width * .2), 0, pil.width, int(pil.height * .14)))))
+        lecturas = []
+        for psm in ('6', '11'):
+            try:
+                lecturas.append(_ocr_zona(tesseract, franja, ['--psm', psm]))
+            except (subprocess.SubprocessError, OSError):
+                pass
+        titulos = [m for texto in lecturas if (m := re.search(r'(ORDEN\s+DE\s+(?:SERVICIO|COMPRA))\b', texto, re.I))]
+        if len(titulos) < 2 or len({' '.join(t[1].upper().split()) for t in titulos}) != 1:
+            return True  # el título no se lee igual en las dos lecturas: no se adivina
+        ficha['tipo'] = ' '.join(titulos[0][1].split()).capitalize()
+        evidencia['tipo'] = {'pagina': 1, 'linea': titulos[0][0], 'requiere_revision': True,
+                             'origen': 'Título del formato del SIGA, leído en la imagen (no salió en el texto); verificar'}
+        orden = True
+    if orden:
+        (numero, linea_n), (fecha, linea_f), votos = recuadros_orden_siga(pil, tesseract)
+        if numero and not ficha.get('numero'):
+            ficha['numero'] = numero
+            evidencia['numero'] = {'pagina': 1, 'linea': linea_n, 'requiere_revision': True,
+                                   'origen': 'Número del recuadro de la orden, leído en la imagen; verificar en el PDF'}
+        if fecha and (not ficha.get('fecha') or not fecha_de_casillas):
+            if ficha.get('fecha') and ficha['fecha'] != fecha:
+                linea_f += f" (antes se tomó {ficha['fecha']} de: «{str(evidencia.get('fecha', {}).get('linea') or '')[:80]}»)"
+            ficha['fecha'] = fecha
+            evidencia['fecha'] = {'pagina': 1, 'linea': linea_f, 'origen': 'Casillas Día/Mes/Año de la orden, leídas en la imagen',
+                                  **({'requiere_revision': True} if votos['fecha'] < 2 else {})}
+            if ficha.get('anio') != int(fecha[:4]):
+                # La fecha de las casillas manda sobre un año suelto leído en otra parte («2023» por «2025»).
+                ficha['anio'] = int(fecha[:4])
+                evidencia['anio'] = {'origen': 'Año de la fecha de la orden', 'linea': fecha}
+        return True
     if not ficha.get('numero'):
         numero, linea = numero_junto_al_titulo(pil, tesseract)
         if numero:

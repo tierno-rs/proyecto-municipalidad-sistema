@@ -107,3 +107,20 @@
 @media (prefers-reduced-motion: reduce) {
   .carpetas-inicio .carpetas-archivo .carpeta-anio:hover, .cola-inicio li button:hover { transform: none; }
 }
+
+/* Aviso de código repetido: eliminar el duplicado y seguir con el siguiente */
+.aviso-duplicado { display: grid; gap: 8px; }
+.aviso-duplicado p { margin: 0; }
+.aviso-duplicado .boton-eliminar-duplicado {
+  justify-self: start; display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 18px;
+  border: 1.5px solid #c2412d; border-radius: 999px; background: #fff; color: #a3321f; font-weight: 700; }
+.aviso-duplicado .boton-eliminar-duplicado:hover:not(:disabled) { background: #c2412d; color: #fff; }
+.aviso-duplicado .boton-eliminar-duplicado .material-symbols-outlined { font-size: 20px; }
+
+/* Código de recuperación de la contraseña */
+.modal-clave .enlace-codigo{display:flex;gap:.6rem;align-items:flex-start;width:100%;margin-top:.9rem;padding:.75rem .9rem;text-align:left;
+  background:var(--verde-suave,#eef7f1);border:1px dashed var(--verde,#1f7a4d);border-radius:10px;color:inherit;font:inherit;cursor:pointer}
+.modal-clave .enlace-codigo:hover{background:#e2f1e8}
+.modal-clave .codigo-recuperacion{margin:.6rem 0;padding:.9rem;text-align:center;font:600 1.35rem/1.2 Consolas,'Courier New',monospace;
+  letter-spacing:.08em;background:#f6f8f7;border:2px solid var(--verde,#1f7a4d);border-radius:10px;user-select:all;word-break:break-all}
+@media print{body *{visibility:hidden}.codigo-recuperacion,.codigo-recuperacion *{visibility:visible}.codigo-recuperacion{position:fixed;top:2rem;left:2rem}}

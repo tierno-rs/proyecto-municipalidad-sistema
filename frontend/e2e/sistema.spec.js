@@ -275,3 +275,91 @@ test('al completar una ficha incompleta se abre la siguiente de la cola',async({
   await expect(page.getByText(/Ficha corregida: CARTA N° 02.*No quedan fichas incompletas/)).toBeVisible();
   expect(errores).toEqual([]);
 });
+
+test('un PDF repetido se elimina como duplicado y se abre el siguiente',async({page})=>{
+  const errores=[];
+  page.on('pageerror',e=>errores.push(e.message));
+  const cert=(n,estado='pendiente',id=String(n).padStart(64,estado==='pendiente'?'c':'d'))=>({id,estado,original:`Scan-${n}.pdf`,origen:`CERTIFICADOS/Scan-${n}.pdf`,
+    nombre:`CERTIFICADO DOMICILIARIO N° 0${n}-2025.pdf`,carpeta:['2025','Certificado domiciliario','Emitidos'],paginas:['CERTIFICADO DOMICILIARIO'],evidencia:{},avisos:[],
+    ficha:{tipo:'Certificado domiciliario',numero:`0${n}`,anio:2025,movimiento:'Emitido',asunto:`Certificado domiciliario de PERSONA ${n}`,fecha:'2025-11-06',remitente:'Gerencia Municipal'}});
+  let pendientes=[cert(51),cert(52)];
+  const archivado=cert(51,'aprobado');
+  let borrado=null;
+  await page.route('**/api/documentos?estado=pendiente*',route=>route.fulfill({json:pendientes}));
+  await page.route('**/api/documentos?numero=*',route=>{
+    const numero=new URL(route.request().url()).searchParams.get('numero');
+    route.fulfill({json:{items:numero==='051'?[archivado]:[],total:numero==='051'?1:0,pagina:1}});
+  });
+  await page.route(/\/api\/documentos\/[0-9a-z]{64}(\/sugerir.*)?(\?.*)?$/,async route=>{
+    const url=new URL(route.request().url()), id=url.pathname.split('/')[3];
+    if(route.request().method()==='DELETE'){borrado={id,motivo:url.searchParams.get('motivo')};pendientes=pendientes.filter(d=>d.id!==id);return route.fulfill({json:{mensaje:'ok'}});}
+    return route.fulfill({json:[...pendientes,archivado].find(d=>d.id===id)||cert(52)});
+  });
+  await page.goto('/');
+  await page.getByLabel('Correo electrónico').fill('admin@e2e.local');
+  await page.locator('input[name="password"]').fill('PruebaE2E2026!');
+  await page.getByRole('button',{name:'Ingresar al archivo'}).click();
+  await page.getByRole('button',{name:/^Carga y revisión/}).click();
+  await page.locator('.panel-pendientes').getByRole('button',{name:'Revisar',exact:true}).first().click();
+  const aviso=page.locator('.aviso-duplicado');
+  await expect(aviso).toContainText('Ya existe un documento con este código.');
+  page.once('dialog',d=>d.accept());
+  await aviso.getByRole('button',{name:'Eliminar duplicado y pasar al siguiente'}).click();
+  await expect(page.getByText(/Duplicado eliminado.*queda 1 documento por revisar/)).toBeVisible();
+  expect(borrado.id).toBe(cert(51).id);
+  expect(borrado.motivo).toContain('Duplicado de CERTIFICADO DOMICILIARIO N° 051-2025.pdf');
+  await expect(page.getByLabel('Número',{exact:true})).toHaveValue('052');
+  await expect(page.locator('.aviso-duplicado')).toHaveCount(0);
+  expect(errores).toEqual([]);
+});
+
+test('perfil, notificaciones, estadísticas y recuperación de contraseña con código',async({page})=>{
+  const errores=[];
+  page.on('pageerror',e=>errores.push(e.message));
+  await page.goto('/');
+  await page.getByLabel('Correo electrónico').fill('revisor@e2e.local');
+  await page.locator('input[name="password"]').fill('PruebaE2E2026!');
+  await page.getByRole('button',{name:'Ingresar al archivo'}).click();
+  await expect(page.getByRole('heading',{name:/^Buen(os|as) (días|tardes|noches)/})).toBeVisible();
+  // Campana: avisa que falta el código de recuperación y lleva al perfil.
+  await page.getByRole('button',{name:/^Notificaciones/}).click();
+  const panel=page.getByRole('dialog',{name:'Notificaciones'});
+  await expect(panel.getByText('Genera tu código de recuperación')).toBeVisible();
+  await page.screenshot({path:'test-results/notificaciones.png'});
+  await panel.getByText('Genera tu código de recuperación').click();
+  await expect(page.getByRole('heading',{name:/revisor/i,level:1})).toBeVisible();
+  await expect(page.getByText('Mi actividad reciente')).toBeVisible();
+  await page.screenshot({path:'test-results/perfil.png',fullPage:true});
+  // Generar el código desde el perfil.
+  await page.getByRole('button',{name:'Generar',exact:true}).click();
+  await page.getByRole('button',{name:/¿Y si olvido mi contraseña\?/}).click();
+  const dialogo=page.getByRole('dialog',{name:'Código de recuperación'});
+  await dialogo.getByLabel('Tu contraseña actual').fill('PruebaE2E2026!');
+  await dialogo.getByRole('button',{name:'Generar código'}).click();
+  const codigo=(await dialogo.getByLabel('Tu código de recuperación').textContent()).trim();
+  expect(codigo).toMatch(/^[A-Z2-9]{5}(-[A-Z2-9]{5}){3}$/);
+  await page.screenshot({path:'test-results/codigo-recuperacion.png'});
+  await dialogo.getByRole('button',{name:'Ya lo guardé'}).click();
+  // Estadísticas en Avance.
+  await page.getByRole('navigation',{name:'Secciones del archivo'}).getByRole('button',{name:/^Avance/}).click();
+  await expect(page.getByRole('heading',{name:'Composición del archivo'})).toBeVisible();
+  await expect(page.getByRole('button',{name:'Exportar a Excel'})).toBeVisible();
+  await page.screenshot({path:'test-results/estadisticas.png',fullPage:true});
+  // Olvidé la contraseña: se recupera con el código y luego se vuelve a la original.
+  await page.getByRole('button',{name:'Cerrar sesión'}).click();
+  await page.getByRole('button',{name:'¿Olvidaste tu contraseña?'}).click();
+  await page.locator('#correo-recuperar').fill('revisor@e2e.local');
+  await page.locator('#codigo-recuperar').fill(codigo.toLowerCase());
+  await page.locator('#nueva-recuperar').fill('RecuperadaE2E2027');
+  await page.locator('#repetir-recuperar').fill('RecuperadaE2E2027');
+  await page.getByRole('button',{name:'Cambiar mi contraseña'}).click();
+  await expect(page.getByRole('status')).toContainText('tu contraseña fue cambiada');
+  await page.screenshot({path:'test-results/recuperar-clave.png'});
+  await page.getByLabel('Correo electrónico').fill('revisor@e2e.local');
+  await page.locator('input[name="password"]').fill('RecuperadaE2E2027');
+  await page.getByRole('button',{name:'Ingresar al archivo'}).click();
+  await expect(page.getByRole('heading',{name:/^Buen(os|as) (días|tardes|noches)/})).toBeVisible();
+  // La base de E2E se descarta al terminar: no hace falta volver a la contraseña inicial
+  // (que además contiene «Prueba», parte del nombre de la cuenta, y hoy ya no se aceptaría).
+  expect(errores).toEqual([]);
+});

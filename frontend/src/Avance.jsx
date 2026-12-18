@@ -1,5 +1,6 @@
 import { plural } from './texto';
 import React, { useEffect, useState } from 'react';
+import Estadisticas from './Estadisticas';
 
 const mesTexto = mes => new Date(mes + '-15T12:00:00Z').toLocaleDateString('es-PE', {month:'short',year:'numeric',timeZone:'America/Lima'});
 
@@ -41,5 +42,6 @@ export default function Avance({api,user}) {
         <div className="metas-lista">{datos.metas.map(m=><article key={m.mes}><div><strong>{mesTexto(m.mes)}</strong><span>{Math.round(m.completados/m.objetivo*100)}%</span></div><progress aria-label={'Meta de '+mesTexto(m.mes)} value={Math.min(m.completados,m.objetivo)} max={m.objetivo}/><small>{m.completados} de {m.objetivo} aprobados · {Math.max(0,m.objetivo-m.completados)} por completar</small></article>)}</div>
       </section>
     </div>
+    <Estadisticas api={api} user={user} />
   </div>;
 }

@@ -37,6 +37,15 @@ CREATE TABLE IF NOT EXISTS sesiones (
     INDEX idx_sesiones_vence (vence)
 ) ENGINE=InnoDB;
 
+-- Código de recuperación de cada cuenta (solo su derivación): sirve una vez para poner otra contraseña
+-- sin el administrador cuando se olvida la actual.
+CREATE TABLE IF NOT EXISTS codigos_recuperacion (
+    usuario_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    codigo VARCHAR(256) NOT NULL,
+    creado DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS intentos_acceso (
     id CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
     intentos INT NOT NULL DEFAULT 0,
