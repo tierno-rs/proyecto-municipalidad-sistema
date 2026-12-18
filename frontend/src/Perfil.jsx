@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { plural } from './texto';
 
-const Icono = ({ nombre }) => <span className="material-symbols-outlined" aria-hidden="true">{nombre}</span>;
+import { Icono } from './Icono';
 const fechaHora = valor => valor ? new Date(valor).toLocaleString('es-PE', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Lima' }) : '—';
 const fechaLarga = valor => valor ? new Date(valor).toLocaleDateString('es-PE', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'America/Lima' }) : '—';
 const ICONOS_ACCION = {

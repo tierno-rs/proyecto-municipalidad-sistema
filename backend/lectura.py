@@ -1506,7 +1506,7 @@ def completar_solicitud(ficha, evidencia, paginas):
 
 # «CONFORMIDAD DE SERVICIOS N° 023-2025-MDT/GM», «CONFORMIDAD DE COMPRA N? 004-20235-MDT/6M»: las emite la
 # Gerencia Municipal. El OCR suele dañar el año («20025», «20Z5») y las siglas («MOT/GM», «MDT/6M»).
-CONFORMIDAD = re.compile(r'^\W*CONFORMIDAD\s+DE\s+(SERVICIOS?|COMPRAS?)\s+N(?:RO)?\W{0,4}\s*([0-9OoIlSZ]{1,4})\s*[-–]\s*'
+CONFORMIDAD = re.compile(r'^\W*CONFORMIDAD\s+DE\s+(SERVICIOS?|COMPRAS?)\s+N(?:RO)?\W{0,4}\s*([0-9OoIlSZD]{1,4})\s*[-–]\s*'
                          r'([0-9OoIlSZ]{4,5})\s*[-–]\s*([A-Z0-9][A-Z0-9/.\- ]{1,14})', re.I | re.M)
 
 
@@ -3043,7 +3043,9 @@ def completar_numero_junto_al_titulo(ficha, evidencia, obtener_pdf, paginas=None
     origen_fecha = str(evidencia.get('fecha', {}).get('origen') or '')
     fecha_de_casillas = 'SIGA' in origen_fecha or 'Casillas' in origen_fecha
     falta = not ficha.get('numero') or not ficha.get('fecha') or (orden and not fecha_de_casillas)
-    if not (sin_titulo or (falta and (orden or ficha.get('tipo') in TITULOS_CON_NUMERO_SUELTO))) or not (tesseract := tesseract_ejecutable()):
+    # Sin código en el texto (sello encima, letra borrosa): el título «CONFORMIDAD DE SERVICIOS N° …» se busca en la imagen.
+    sin_codigo = not sin_titulo and ficha.get('tipo') in (None, '', 'Carta', 'Acta', 'Otro') and not ficha.get('numero')
+    if not (sin_titulo or sin_codigo or (falta and (orden or ficha.get('tipo') in TITULOS_CON_NUMERO_SUELTO))) or not (tesseract := tesseract_ejecutable()):
         return False
     try:
         with PDFIUM_LOCK:
@@ -3051,6 +3053,22 @@ def completar_numero_junto_al_titulo(ficha, evidencia, obtener_pdf, paginas=None
             pil = pagina.render(scale=min(300 / 72, 3600 / max(pagina.get_size()))).to_pil()
     except (RuntimeError, OSError, pypdfium2.PdfiumError):
         return False
+    if sin_codigo:
+        from PIL import ImageOps
+        cabecera = ImageOps.autocontrast(ImageOps.grayscale(pil.convert('RGB').crop((0, int(pil.height * .12), pil.width, int(pil.height * .40)))))
+        try:
+            texto = _ocr_zona(tesseract, cabecera, ['--psm', '6'])
+        except (subprocess.SubprocessError, OSError):
+            return True
+        if CONFORMIDAD.search(texto):
+            completar_conformidad(ficha, evidencia, [texto])
+            for campo in ('tipo', 'numero'):
+                evidencia[campo] = {**evidencia.get(campo, {}), 'requiere_revision': True,
+                                    'origen': evidencia.get(campo, {}).get('origen', '') + ' · leído en la imagen; verificar'}
+            if not ficha.get('anio') and re.fullmatch(r'\d{4}-\d{2}-\d{2}', str(ficha.get('fecha') or '')):
+                ficha['anio'] = int(ficha['fecha'][:4])
+            conciliar_anio_y_fecha(ficha, evidencia)
+        return True
     if sin_titulo:
         from PIL import ImageOps
         franja = ImageOps.autocontrast(ImageOps.grayscale(pil.convert('RGB').crop((int(pil.width * .2), 0, pil.width, int(pil.height * .14)))))

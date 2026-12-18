@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 
-const Icono = ({ nombre }) => <span className="material-symbols-outlined" aria-hidden="true">{nombre}</span>;
+import { Icono } from './Icono';
 const CLAVE_VISTAS = 'archivo-notificaciones-vistas';
 
 // Campana de la cabecera: avisos según el rol (pendientes, plazos, respaldos, metas, seguridad).

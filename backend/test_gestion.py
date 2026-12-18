@@ -1239,6 +1239,38 @@ class GestionTest(unittest.TestCase):
         self.assertEqual(c.get('/api/auth/perfil').json()['otras_sesiones'],0)
         c.patch('/api/auth/perfil',json={'nombre':'revisor'})
 
+    def test_32f_aprobar_completas_duplicados_y_reportes(self):
+        def lectura_con(numero):
+            def leer(contenido):
+                ficha, ev, paginas, extra = lectura(contenido)
+                return {**ficha, 'numero': numero, 'anio': 2023}, ev, [p.replace('019-2024', numero + '-2023') for p in paginas], extra
+            return leer
+        subidos = {}
+        for etiqueta, numero in (('dup-a', '771'), ('dup-b', '771'), ('unica', '772')):
+            with patch('app.leer_pdf', side_effect=lectura_con(numero)):
+                r = self.clientes['registro'].post('/api/documentos', files={'archivo': (f'bloque-{etiqueta}.pdf', pdf('bloque-' + etiqueta), 'application/pdf')})
+            self.assertEqual(r.status_code, 200, r.text)
+            subidos[etiqueta] = r.json()['documento']
+        c = self.clientes['revisor']
+        self.assertEqual(self.clientes['registro'].post('/api/documentos/aprobar-completas', json={}).status_code, 403)
+        duplicados = set(c.get('/api/documentos/pendientes/duplicados').json()['ids'])
+        self.assertTrue({subidos['dup-a']['id'], subidos['dup-b']['id']} <= duplicados)
+        self.assertNotIn(subidos['unica']['id'], duplicados)
+        vista = c.post('/api/documentos/aprobar-completas', json={'aplicar': False}).json()
+        self.assertGreaterEqual(vista['aprobables'], 1); self.assertGreaterEqual(vista['revisar'].get('posible duplicado', 0), 2)
+        self.assertEqual(c.get('/api/documentos/' + subidos['unica']['id']).json()['estado'], 'pendiente')  # la vista previa no cambia nada
+        r = c.post('/api/documentos/aprobar-completas', json={'aplicar': True}).json()
+        self.assertGreaterEqual(r['aprobadas'], 1)
+        self.assertEqual(c.get('/api/documentos/' + subidos['unica']['id']).json()['estado'], 'aprobado')
+        for clave in ('dup-a', 'dup-b'):
+            self.assertEqual(c.get('/api/documentos/' + subidos[clave]['id']).json()['estado'], 'pendiente')
+        # Reportes de documentos: solo revisor y administrador, en los tres formatos.
+        self.assertEqual(self.clientes['consulta'].get('/api/operaciones/reporte').status_code, 403)
+        for formato, inicio in (('xlsx', b'PK'), ('pdf', b'%PDF'), ('csv', b'\xef\xbb\xbfDocumento')):
+            r = c.get(f'/api/operaciones/reporte?formato={formato}&anio=2023')
+            self.assertEqual(r.status_code, 200, r.text[:200]); self.assertTrue(r.content.startswith(inicio), formato)
+        self.assertEqual(c.get('/api/operaciones/reporte?desde=2024-02-01&hasta=2024-01-01').status_code, 422)
+
     def test_32b_recuperar_contrasena_con_codigo(self):
         c=self.clientes['registro']
         self.assertFalse(c.get('/api/auth/codigo-recuperacion').json()['tiene'])

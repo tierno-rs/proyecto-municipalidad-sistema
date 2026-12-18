@@ -1,12 +1,15 @@
-"""Papelera y ubicación física en bloque del archivo municipal."""
+"""Papelera, reportes de documentos y ubicación física en bloque del archivo municipal."""
+import csv
+import io
 import json
 import os
 import hashlib
 from pathlib import Path
+from datetime import date
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from mysql_db import conexion
 from usuarios import identidad
@@ -63,6 +66,57 @@ def previsualizar_papelera(clave: str, usuario: Usuario):
             raise HTTPException(404, 'El PDF original no está disponible.')
         auditar(sql, usuario['uid'], 'ver_pdf_papelera', 'documentos', clave, documento=clave)
     return FileResponse(ruta, media_type='application/pdf', headers={'Content-Disposition':'inline; filename="documento-papelera.pdf"'})
+
+
+@router.get('/reporte')
+def reporte(usuario: Usuario, formato: Literal['csv', 'pdf', 'xlsx'] = 'xlsx',
+            anio: int | None = Query(None, ge=2000, le=2100), tipo: str = Query('', max_length=80),
+            movimiento: Literal['', 'Emitido', 'Recibido'] = '', desde: date | None = None, hasta: date | None = None):
+    """Documentos aprobados con los mismos filtros de la búsqueda, en Excel, CSV o PDF. El periodo es la fecha
+    escrita en el documento (la de la ficha), no la de registro."""
+    if usuario['rol'] not in ('admin', 'revisor'):
+        raise HTTPException(403, 'Solo administradores y revisores pueden exportar reportes.')
+    if desde and hasta and desde > hasta:
+        raise HTTPException(422, 'La fecha inicial no puede ser posterior a la final.')
+    condiciones, valores = ["d.estado='aprobado'"], []
+    for campo, valor in (('d.anio', anio), ('d.tipo', tipo), ('d.movimiento', movimiento)):
+        if valor:
+            condiciones.append(campo + '=%s'); valores.append(valor)
+    fecha_doc = "JSON_UNQUOTE(JSON_EXTRACT(d.datos,'$.ficha.fecha'))"
+    if desde:
+        condiciones.append(fecha_doc + '>=%s'); valores.append(desde.isoformat())
+    if hasta:
+        condiciones.append(fecha_doc + '<=%s'); valores.append(hasta.isoformat())
+    campo = lambda c: f"JSON_UNQUOTE(JSON_EXTRACT(d.datos,'$.ficha.{c}')) {c}"
+    with conexion() as sql:
+        sql.execute('SELECT d.nombre,d.tipo,d.numero,d.anio,d.movimiento,' + ','.join(campo(c) for c in ('fecha', 'remitente', 'destinatario', 'ubicacion_fisica', 'asunto'))
+                    + ",JSON_LENGTH(d.datos,'$.paginas') folios FROM documentos d WHERE " + ' AND '.join(condiciones)
+                    + ' ORDER BY d.anio,' + fecha_doc + ',d.nombre LIMIT 10001', valores)
+        filas = sql.fetchall()
+        if len(filas) > 10000:
+            raise HTTPException(422, 'El reporte supera 10 000 documentos. Acota el año o el periodo.')
+        auditar(sql, usuario['uid'], 'exportar_reporte', 'documentos', anio or 'todos',
+                {'formato': formato, 'cantidad': len(filas), 'tipo': tipo, 'movimiento': movimiento, 'desde': str(desde or ''), 'hasta': str(hasta or '')})
+    limpio = lambda v: '' if v in (None, 'null') else v
+    encabezados = ['Documento', 'Tipo', 'Número', 'Año', 'Fecha', 'Movimiento', 'Remitente', 'Destinatario', 'Asunto', 'Ubicación física', 'Folios']
+    registros = [[f['nombre'], f['tipo'], f['numero'], f['anio'], limpio(f['fecha']), f['movimiento'], limpio(f['remitente']), limpio(f['destinatario']),
+                  limpio(f['asunto']), limpio(f['ubicacion_fisica']), f['folios'] or ''] for f in filas]
+    nombre = 'archivo-gerencia' + (f'-{anio}' if anio else '')
+    if formato == 'csv':
+        salida = io.StringIO(); escritor = csv.writer(salida, delimiter=';'); escritor.writerow(encabezados)
+        escritor.writerows([["'" + str(v) if str(v).lstrip().startswith(('=', '+', '-', '@')) else str(v if v is not None else '') for v in fila] for fila in registros])
+        return Response(salida.getvalue().encode('utf-8-sig'), media_type='text/csv', headers={'Content-Disposition': f'attachment; filename="{nombre}.csv"'})
+    if formato == 'xlsx':
+        from reporte_xlsx import libro_xlsx
+        return Response(libro_xlsx(encabezados, registros, 'Documentos'), media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                        headers={'Content-Disposition': f'attachment; filename="{nombre}.xlsx"'})
+    from reporte_pdf import reporte_documentos
+    para_pdf = [[f['nombre'], f['tipo'], f['numero'], f['anio'], f['movimiento'], limpio(f['asunto']),
+                 ' | '.join(x for x in (f"Fecha: {limpio(f['fecha']) or 'sin fecha'}", limpio(f['remitente']) and 'De: ' + limpio(f['remitente']),
+                                        limpio(f['destinatario']) and 'Para: ' + limpio(f['destinatario'])) if x),
+                 ' | '.join(x for x in (f"Folios: {f['folios'] or '-'}", limpio(f['ubicacion_fisica']) and 'Ubicación: ' + limpio(f['ubicacion_fisica'])) if x)] for f in filas]
+    return Response(reporte_documentos(para_pdf, anio, titulo='Reporte documental'), media_type='application/pdf',
+                    headers={'Content-Disposition': f'attachment; filename="{nombre}.pdf"'})
 
 
 class UbicacionBloque(BaseModel):

@@ -271,7 +271,7 @@ test('un PDF repetido se elimina como duplicado y se abre el siguiente',async({p
   await page.getByRole('button',{name:/^Carga y revisión/}).click();
   await page.locator('.panel-pendientes').getByRole('button',{name:'Revisar',exact:true}).first().click();
   const aviso=page.locator('.aviso-duplicado');
-  await expect(aviso).toContainText('Ya existe un documento con este código.');
+  await expect(aviso).toContainText('Ya existe un documento archivado con este código.');
   page.once('dialog',d=>d.accept());
   await aviso.getByRole('button',{name:'Eliminar duplicado y pasar al siguiente'}).click();
   await expect(page.getByText(/Duplicado eliminado.*queda 1 documento por revisar/)).toBeVisible();

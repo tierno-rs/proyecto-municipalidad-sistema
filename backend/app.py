@@ -1,3 +1,4 @@
+import collections
 import hashlib
 import os
 import re
@@ -739,6 +740,85 @@ def aprobar(clave: str, ficha: Ficha, usuario: Usuario):
     if not repo.guardar_pendiente(doc, actor=usuario['uid'], motivo=ficha.observacion):
         raise HTTPException(409, "La ficha cambió mientras la revisabas. Actualiza la pantalla.")
     return ficha_publica(doc)
+
+
+def clave_codigo(ficha):
+    """Tipo, número (sin ceros a la izquierda), año y siglas normalizados: dos fichas con la misma clave son el mismo documento."""
+    numero = str(ficha.get('numero') or '').strip().upper()
+    if not numero or not ficha.get('tipo') or not ficha.get('anio'):
+        return None
+    return (normalizar(ficha['tipo']), numero.lstrip('0') or '0', int(ficha['anio']),
+            re.sub(r'[\s.]', '', str(ficha.get('siglas') or '')).upper())
+
+
+def duplicados_pendientes(pendientes):
+    """Claves repetidas entre los pendientes y entre pendientes y aprobados."""
+    grupos = {}
+    for doc in pendientes:
+        if (clave := clave_codigo(doc['ficha'])):
+            grupos.setdefault(clave, []).append(doc['id'])
+    with conexion() as sql:
+        sql.execute("SELECT tipo,numero,anio,JSON_UNQUOTE(JSON_EXTRACT(datos,'$.ficha.siglas')) siglas FROM documentos WHERE estado='aprobado'")
+        aprobados = {clave_codigo({**f, 'siglas': '' if f['siglas'] in (None, 'null') else f['siglas']}) for f in sql.fetchall()}
+    return {clave: ids for clave, ids in grupos.items() if len(ids) > 1 or clave in aprobados}, aprobados
+
+
+class AprobacionEnBloque(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    aplicar: bool = False
+
+
+@app.post('/api/documentos/aprobar-completas')
+def aprobar_completas(datos: AprobacionEnBloque, usuario: Usuario):
+    """Aprueba de una vez las fichas pendientes completas: todos los datos obligatorios, ningún campo marcado
+    «para revisar», sin clasificación contradictoria y sin otro documento con el mismo código. Sin «aplicar»
+    solo cuenta cuáles y por qué no se aprueban las demás."""
+    permiso(usuario, 'aprobar')
+    pendientes = list(repo.listar('pendiente', False))
+    duplicados, _ = duplicados_pendientes(pendientes)
+    listas, motivos = [], collections.Counter()
+    for doc in pendientes:
+        ficha, evidencia = doc.get('ficha') or {}, doc.get('evidencia') or {}
+        if doc.get('clasificacion_conflictiva'):
+            motivos['clasificación contradictoria'] += 1; continue
+        if any(isinstance(e, dict) and e.get('requiere_revision') for e in evidencia.values()):
+            motivos['tiene datos marcados para revisar'] += 1; continue
+        if (clave := clave_codigo(ficha)) in duplicados:
+            motivos['posible duplicado'] += 1; continue
+        try:
+            candidata = Ficha(**{k: v for k, v in ficha.items() if k in Ficha.model_fields and v not in (None,)},
+                              version=doc.get('version', 0), observacion='Aprobada en bloque: ficha completa, sin datos por revisar')
+            if not tipo_canonico(candidata.tipo):
+                raise ValueError('tipo')
+        except (ValueError, TypeError):
+            motivos['faltan datos obligatorios'] += 1; continue
+        if datos_faltantes(candidata, doc):
+            motivos['falta la fecha o el destinatario'] += 1; continue
+        listas.append((doc, candidata))
+    resumen = {'aprobables': len(listas), 'revisar': dict(motivos), 'total': len(pendientes),
+               'ejemplos': [d.get('nombre') or d['original'] for d, _ in listas[:5]]}
+    if not datos.aplicar:
+        return resumen
+    aprobadas = 0
+    for doc, candidata in listas:
+        try:
+            comprobar_revision(doc, candidata)
+        except HTTPException:
+            continue
+        archivar(doc, candidata, usuario)
+        aprobadas += bool(repo.guardar_pendiente(doc, actor=usuario['uid'], motivo=candidata.observacion))
+    return {**resumen, 'aprobadas': aprobadas,
+            'mensaje': f'Se aprobaron {aprobadas} de {len(listas)} fichas completas.' + (' Algunas cambiaron mientras tanto: vuelve a intentarlo.' if aprobadas < len(listas) else '')}
+
+
+@app.get('/api/documentos/pendientes/duplicados')
+def pendientes_duplicados(usuario: Usuario):
+    """Ids de pendientes que repiten el código de otra ficha (pendiente o ya aprobada)."""
+    permiso(usuario, 'aprobar')
+    pendientes = list(repo.listar('pendiente', False))
+    duplicados, aprobados = duplicados_pendientes(pendientes)
+    return {'ids': sorted({i for ids in duplicados.values() for i in ids}),
+            'grupos': [{'ids': ids, 'ya_aprobado': clave in aprobados} for clave, ids in duplicados.items()]}
 
 
 # Correspondencia y conformidades: siempre van dirigidas a alguien. Acuerdos, resoluciones y anexos no.

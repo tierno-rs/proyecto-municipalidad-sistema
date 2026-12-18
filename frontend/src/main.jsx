@@ -6,17 +6,14 @@ import '@fontsource/instrument-sans/500.css';
 import '@fontsource/instrument-sans/600.css';
 import '@fontsource/instrument-sans/700.css';
 import 'material-symbols/outlined.css';
-import './styles.css';
+import './estilos.css';
 import { plural } from './texto';
-import './ux.css';
-import './diseno.css';
-import './tema.css';
-import './acceso.css';
-import './interior.css';
-import './completo.css';
-import './pulido.css';
+import { api } from './api';
+import { Icono } from './Icono';
+import { Login, CambiarClave } from './Cuenta';
 import { Gestion, Historial, CargasServidor, ROLES } from './Gestion';
 import Perfil from './Perfil';
+import { UbicacionEnBloque } from './Operaciones';
 import Notificaciones from './Notificaciones';
 import NombreDocumento from './NombreDocumento';
 import { PanelIA, AsistenteArchivo } from './Inteligencia';
@@ -78,155 +75,7 @@ const ruta = niveles => ['Archivo de Gerencia', ...niveles].join(' / ');
 
 function permitirSalida() { return window.dispatchEvent(new Event('archivo-salir', { cancelable: true })); }
 
-const nombresCampo = {
-  tipo: 'Tipo documental', numero: 'Número', anio: 'Año', siglas: 'Siglas', fecha: 'Fecha', asunto: 'Asunto',
-  movimiento: 'Movimiento', remitente: 'Remitente', destinatario: 'Destinatario', presentado_por: 'Presentado por',
-  ubicacion_fisica: 'Ubicación física', correo: 'Correo', clave: 'Contraseña', nombre: 'Nombre', observacion: 'Motivo',
-};
-const mensajesEstado = {
-  413: 'El archivo es demasiado grande.', 429: 'Demasiados intentos. Espera unos minutos.',
-  502: 'No hay conexión con el servidor. Verifica que el backend esté encendido.',
-  503: 'El servidor no está disponible en este momento. Inténtalo en unos segundos.',
-};
-function mensajeValidacion(item) {
-  const campo = nombresCampo[item.loc?.at(-1)];
-  let texto = String(item.msg || '').replace(/^Value error, /, '');
-  if (item.type === 'string_pattern_mismatch') texto = 'tiene un formato no válido';
-  else if (item.type === 'missing') texto = 'es obligatorio';
-  else if (item.type?.startsWith('string_too_short')) texto = 'es demasiado corto';
-  else if (item.type?.startsWith('string_too_long')) texto = 'es demasiado largo';
-  else if (item.type === 'date_from_datetime_parsing' || item.type === 'date_parsing') texto = 'no es una fecha válida';
-  return campo ? campo + ': ' + texto : texto;
-}
 
-async function api(path, options = {}) {
-  const headers = new Headers(options.headers);
-  const response = await fetch('/api' + path, { ...options, headers, credentials: 'same-origin' });
-  if (!response.ok) {
-    if (response.status === 401 && !path.startsWith('/auth/')) window.dispatchEvent(new Event('sesion-vencida'));
-    const data = await response.json().catch(() => ({}));
-    const error = new Error(typeof data.detail === 'string' ? data.detail :
-      Array.isArray(data.detail) ? data.detail.map(mensajeValidacion).join(' · ') :
-      mensajesEstado[response.status] || 'No se pudo completar la operación (' + response.status + ').');
-    error.status = response.status;
-    throw error;
-  }
-  const tipo = response.headers.get('content-type') || '';
-  // PDF, imágenes y hojas de Excel llegan como archivo; lo demás es JSON.
-  return tipo.startsWith('application/pdf') || tipo.startsWith('image/') || tipo.includes('spreadsheetml') ? response.blob() : response.json();
-}
-
-// Ilustración del inicio de sesión: documentos que flotan y uno que se archiva en la carpeta.
-// Es decorativa (aria-hidden); con «reducir movimiento» queda quieta.
-function IlustracionArchivo() {
-  const lineas = n => Array.from({ length: n }, (_, i) => <i key={i} />);
-  return <div className="ilustracion-archivo" aria-hidden="true">
-    <div className="hoja hoja-doc"><b>DOC</b>{lineas(3)}</div>
-    <div className="hoja hoja-informe"><b>INFORME</b>{lineas(4)}</div>
-    <div className="hoja hoja-memorando"><b>MEMORANDO</b>{lineas(3)}</div>
-    <div className="hoja hoja-viajera"><b>CARTA</b>{lineas(3)}</div>
-    <div className="carpeta-archivo"><span className="carpeta-pestana" /><span className="carpeta-frente">ARCHIVO DE GERENCIA</span></div>
-    <div className="hoja hoja-acta"><b>ACTA</b>{lineas(3)}</div>
-    <span className="destello destello-1">✦</span><span className="destello destello-2">✦</span><span className="destello destello-3">✦</span>
-  </div>;
-}
-
-function Login({ alIngresar }) {
-  const [error, setError] = useState('');
-  const [aviso, setAviso] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [visible, setVisible] = useState(false);
-  const [recuperar, setRecuperar] = useState(false);
-  const formulario = useRef(null);
-  function cambiarModo(nuevaRecuperacion = false) {
-    formulario.current?.reset();
-    setRecuperar(nuevaRecuperacion);
-    setVisible(false);
-    setError('');
-    setAviso('');
-  }
-  async function ingresar(event) {
-    event.preventDefault();
-    const data = new FormData(event.currentTarget);
-    setError('');
-    setAviso('');
-    setBusy(true);
-    try {
-      const correo = String(data.get('email')).trim();
-      if (recuperar) {
-        if (data.get('nueva') !== data.get('repetir')) { setError('Las dos contraseñas nuevas no coinciden.'); return; }
-        const r = await api('/auth/recuperar', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ correo, codigo: String(data.get('codigo')).trim(), nueva: data.get('nueva') }),
-        });
-        formulario.current?.reset();
-        setRecuperar(false);
-        setAviso(r.mensaje);
-      } else {
-        const usuario = await api('/auth/ingresar', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ correo, clave: data.get('password'), recordar: Boolean(data.get('recordar')) }),
-        });
-        alIngresar(usuario);
-      }
-    }
-    catch (err) {
-      setError(err.message || 'No se pudo conectar con el servidor. Inténtalo nuevamente.');
-    }
-    finally { setBusy(false); }
-  }
-  const [mayusculas, setMayusculas] = useState(false);
-  const revisarMayusculas = event => setMayusculas(Boolean(event.getModifierState?.('CapsLock')));
-  return <section className="acceso">
-    <div className="acceso-tarjeta">
-    <aside className="acceso-panel">
-      <div className="acceso-marca"><img src="/logo-tamburco.png?v=original" width="44" height="50" alt="Escudo de la Municipalidad Distrital de Tamburco" /><span>Municipalidad Distrital<br />de Tamburco</span></div>
-      <span className="acceso-etiqueta">Gestión documental</span>
-      <h2>Archivo digital<br />de Gerencia</h2>
-      <p>Encuentra y organiza la documentación de tu área en un solo lugar.</p>
-      <IlustracionArchivo />
-      <div className="acceso-chip"><Icono nombre="folder_copy" /><span><strong>Archivo de Gerencia</strong><small>Documentos · Carpetas · Consultas</small></span><Icono nombre="verified" /></div>
-    </aside>
-    <div className="acceso-formulario">
-    <form ref={formulario} className="login" onSubmit={ingresar} aria-busy={busy}>
-      <h1>{recuperar ? 'Recuperar contraseña' : 'Iniciar sesión'}</h1>
-      <p className="suave">{recuperar ? 'Usa el código de recuperación que generaste en «Cambiar contraseña» y elige una contraseña nueva.' : 'Ingresa tu correo y contraseña para continuar.'}</p>
-      {error && <p role="alert" className="error acceso-alerta"><Icono nombre="error" />{error}</p>}
-      {aviso && <p role="status" className="destino acceso-alerta"><Icono nombre="info" />{aviso}</p>}
-      {!recuperar && <>
-        <label htmlFor="correo-acceso">Correo electrónico</label>
-        <div className="campo-acceso"><Icono nombre="mail" /><input id="correo-acceso" type="email" name="email" placeholder="nombre@munitamburco.gob.pe" autoComplete="username" maxLength={254} disabled={busy} autoFocus required /></div>
-        <label htmlFor="clave-acceso">Contraseña</label>
-        <div className="campo-acceso clave-acceso"><Icono nombre="lock" /><input id="clave-acceso" type={visible ? 'text' : 'password'} name="password" placeholder="Tu contraseña" autoComplete="current-password" disabled={busy} required onKeyUp={revisarMayusculas} onKeyDown={revisarMayusculas} onBlur={() => setMayusculas(false)} />
-          <button type="button" disabled={busy} aria-label={visible ? 'Ocultar contraseña' : 'Mostrar contraseña'} aria-pressed={visible} title={visible ? 'Ocultar contraseña' : 'Mostrar contraseña'} onClick={() => setVisible(!visible)}><Icono nombre={visible ? 'visibility_off' : 'visibility'} /></button>
-        </div>
-        {mayusculas && <p className="aviso-mayusculas" role="status"><Icono nombre="keyboard_capslock" />Tienes activadas las mayúsculas (Bloq Mayús).</p>}
-        <label className="recordar-acceso"><input name="recordar" type="checkbox" disabled={busy} />Mantener mi sesión en este equipo</label>
-        <button className="primario boton-ingresar" disabled={busy}>{busy ? <><span className="girando" aria-hidden="true" />Ingresando…</> : <>Ingresar al archivo<Icono nombre="arrow_forward" /></>}</button>
-        <button className="enlace-acceso" type="button" disabled={busy} onClick={() => cambiarModo(true)}>¿Olvidaste tu contraseña?</button>
-      </>}
-      {recuperar && <>
-        <label htmlFor="correo-recuperar">Correo electrónico</label>
-        <div className="campo-acceso"><Icono nombre="mail" /><input id="correo-recuperar" type="email" name="email" placeholder="nombre@munitamburco.gob.pe" autoComplete="username" maxLength={254} disabled={busy} autoFocus required /></div>
-        <label htmlFor="codigo-recuperar">Código de recuperación</label>
-        <div className="campo-acceso"><Icono nombre="password" /><input id="codigo-recuperar" name="codigo" placeholder="XXXXX-XXXXX-XXXXX-XXXXX" autoComplete="off" spellCheck={false} maxLength={64} disabled={busy} required style={{ textTransform: 'uppercase' }} /></div>
-        <label htmlFor="nueva-recuperar">Nueva contraseña</label>
-        <div className="campo-acceso clave-acceso"><Icono nombre="lock" /><input id="nueva-recuperar" type={visible ? 'text' : 'password'} name="nueva" placeholder="Mínimo 10 caracteres, letras y números" autoComplete="new-password" minLength={10} disabled={busy} required />
-          <button type="button" disabled={busy} aria-label={visible ? 'Ocultar contraseña' : 'Mostrar contraseña'} aria-pressed={visible} title={visible ? 'Ocultar contraseña' : 'Mostrar contraseña'} onClick={() => setVisible(!visible)}><Icono nombre={visible ? 'visibility_off' : 'visibility'} /></button>
-        </div>
-        <label htmlFor="repetir-recuperar">Repite la nueva contraseña</label>
-        <div className="campo-acceso"><Icono nombre="lock" /><input id="repetir-recuperar" type={visible ? 'text' : 'password'} name="repetir" autoComplete="new-password" minLength={10} disabled={busy} required /></div>
-        <button className="primario boton-ingresar" disabled={busy}>{busy ? <><span className="girando" aria-hidden="true" />Guardando…</> : <>Cambiar mi contraseña<Icono nombre="arrow_forward" /></>}</button>
-        <button className="enlace-acceso" type="button" disabled={busy} onClick={() => cambiarModo(false)}>Volver a iniciar sesión</button>
-        <p className="acceso-ayuda"><Icono nombre="help" /><span>¿No tienes código? Pide al <strong>administrador del archivo</strong> que restablezca tu contraseña desde Administración → Usuarios.</span></p>
-      </>}
-      {!recuperar && <p className="acceso-ayuda"><Icono nombre="help" /><span>¿Aún no tienes cuenta? Pídele acceso al <strong>administrador del archivo</strong>.</span></p>}
-      <small className="acceso-pie">Acceso del personal autorizado de la Gerencia Municipal.</small>
-    </form>
-    </div>
-    </div>
-  </section>;
-}
 
 const sinVisorPDF = () => navigator.pdfViewerEnabled === false ||
   /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) || window.matchMedia('(max-width: 700px)').matches;
@@ -327,85 +176,6 @@ function DocumentoModal({ doc, cerrar, abrir, editar, renombrar, alRenombrar }) 
   </dialog>;
 }
 
-function CambiarClave({ cerrar }) {
-  const [datos, setDatos] = useState({ actual: '', nueva: '', repetir: '' });
-  const [estado, setEstado] = useState({ ocupado: false, error: '', listo: '' });
-  const [modoCodigo, setModoCodigo] = useState(false);
-  const [codigo, setCodigo] = useState({ tiene: false, creado: null, nuevo: '', copiado: false });
-  useEffect(() => { api('/auth/codigo-recuperacion').then(r => setCodigo(c => ({ ...c, ...r }))).catch(() => {}); }, []);
-  async function generarCodigo(event) {
-    event.preventDefault();
-    setEstado({ ocupado: true, error: '', listo: '' });
-    try {
-      const r = await api('/auth/codigo-recuperacion', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ actual: datos.actual }) });
-      setCodigo({ tiene: true, creado: new Date().toISOString(), nuevo: r.codigo, copiado: false });
-      setEstado({ ocupado: false, error: '', listo: r.mensaje });
-      setDatos({ actual: '', nueva: '', repetir: '' });
-    } catch (err) { setEstado({ ocupado: false, error: err.message, listo: '' }); }
-  }
-  function cambiarModo(codigoActivo) {
-    setModoCodigo(codigoActivo);
-    setEstado({ ocupado: false, error: '', listo: '' });
-    setDatos({ actual: '', nueva: '', repetir: '' });
-    setCodigo(c => ({ ...c, nuevo: '', copiado: false }));
-  }
-  const primerCampo = useRef(null);
-  useEffect(() => {
-    primerCampo.current?.focus();
-    const escape = e => { if (e.key === 'Escape') cerrar(); };
-    window.addEventListener('keydown', escape);
-    return () => window.removeEventListener('keydown', escape);
-  }, []);
-  async function enviar(event) {
-    event.preventDefault();
-    if (datos.nueva !== datos.repetir) { setEstado({ ocupado: false, error: 'Las dos contraseñas nuevas no coinciden.', listo: '' }); return; }
-    setEstado({ ocupado: true, error: '', listo: '' });
-    try {
-      const r = await api('/auth/clave', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ actual: datos.actual, nueva: datos.nueva }) });
-      setEstado({ ocupado: false, error: '', listo: r.mensaje });
-      setDatos({ actual: '', nueva: '', repetir: '' });
-    } catch (err) { setEstado({ ocupado: false, error: err.message, listo: '' }); }
-  }
-  const campo = (clave, etiqueta, extra = {}) => <label>{etiqueta}<input type="password" required value={datos[clave]}
-    onChange={e => setDatos({ ...datos, [clave]: e.target.value })} {...extra} /></label>;
-  if (modoCodigo) return <div className="fondo-modal" onMouseDown={e => { if (e.target === e.currentTarget) cerrar(); }}>
-    <form className="panel modal-clave" role="dialog" aria-modal="true" aria-labelledby="titulo-codigo" onSubmit={generarCodigo}>
-      <div className="fila"><h2 id="titulo-codigo"><Icono nombre="password" />Código de recuperación</h2><button type="button" onClick={cerrar} aria-label="Cerrar">✕</button></div>
-      <p className="suave">Si algún día olvidas tu contraseña, con tu correo y este código podrás poner una nueva desde «¿Olvidaste tu contraseña?», sin depender del administrador. Sirve una sola vez.</p>
-      {codigo.nuevo ? <>
-        <p className="codigo-recuperacion" aria-label="Tu código de recuperación">{codigo.nuevo}</p>
-        <p className="aviso">Anótalo o imprímelo y guárdalo en un lugar seguro: <strong>no se volverá a mostrar</strong>. Quien lo tenga junto con tu correo puede cambiar tu contraseña.</p>
-        <div className="acciones">
-          <button type="button" onClick={() => navigator.clipboard?.writeText(codigo.nuevo).then(() => setCodigo(c => ({ ...c, copiado: true })))}><Icono nombre="content_copy" />{codigo.copiado ? 'Copiado' : 'Copiar'}</button>
-          <button type="button" onClick={() => window.print()}><Icono nombre="print" />Imprimir</button>
-          <button type="button" className="primario" onClick={cerrar}>Ya lo guardé</button></div>
-      </> : <>
-        <p className={codigo.tiene ? 'destino' : 'aviso'} role="status">{codigo.tiene
-          ? 'Ya tienes un código generado' + (codigo.creado ? ' el ' + new Date(codigo.creado).toLocaleDateString('es-PE') : '') + '. Si generas otro, el anterior deja de servir.'
-          : 'Aún no tienes un código de recuperación. Genéralo ahora, mientras recuerdas tu contraseña.'}</p>
-        {campo('actual', 'Tu contraseña actual', { autoComplete: 'current-password', autoFocus: true })}
-        {estado.error && <p className="error" role="alert">{estado.error}</p>}
-        <div className="acciones"><button type="button" onClick={() => cambiarModo(false)}>Volver</button>
-          <button className="primario" disabled={estado.ocupado}>{estado.ocupado ? 'Generando…' : codigo.tiene ? 'Generar un código nuevo' : 'Generar código'}</button></div>
-      </>}
-    </form>
-  </div>;
-  return <div className="fondo-modal" onMouseDown={e => { if (e.target === e.currentTarget) cerrar(); }}>
-    <form className="panel modal-clave" role="dialog" aria-modal="true" aria-labelledby="titulo-clave" onSubmit={enviar}>
-      <div className="fila"><h2 id="titulo-clave"><Icono nombre="key" />Cambiar contraseña</h2><button type="button" onClick={cerrar} aria-label="Cerrar">✕</button></div>
-      <p className="suave">Usa al menos 10 caracteres, con letras y números, y que no contenga tu nombre ni tu correo.</p>
-      {campo('actual', 'Contraseña actual', { autoComplete: 'current-password', ref: primerCampo })}
-      {campo('nueva', 'Nueva contraseña', { autoComplete: 'new-password', minLength: 10 })}
-      {campo('repetir', 'Repite la nueva contraseña', { autoComplete: 'new-password', minLength: 10 })}
-      {estado.error && <p className="error" role="alert">{estado.error}</p>}
-      {estado.listo && <p className="destino" role="status">{estado.listo}</p>}
-      <div className="acciones"><button type="button" onClick={cerrar}>{estado.listo ? 'Cerrar' : 'Cancelar'}</button>
-        <button className="primario" disabled={estado.ocupado}>{estado.ocupado ? 'Guardando…' : 'Cambiar contraseña'}</button></div>
-      <button type="button" className="enlace-codigo" onClick={() => cambiarModo(true)}><Icono nombre="password" />
-        <span><strong>¿Y si olvido mi contraseña?</strong> {codigo.tiene ? 'Ya tienes un código de recuperación. Puedes generar otro.' : 'Genera tu código de recuperación.'}</span></button>
-    </form>
-  </div>;
-}
 
 // Fichas ya archivadas a las que les falta la fecha o el destinatario (el OCR no pudo leerlos).
 function FichasIncompletas({ corregir, recarga }) {
@@ -646,7 +416,13 @@ function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar, 
   useEffect(()=>{
     if(!ficha.tipo || !ficha.numero || !ficha.anio){setCoincidencias([]);return;}
     const c=new AbortController();
-    const timer=setTimeout(()=>{const q=new URLSearchParams({numero:ficha.numero,anio:String(ficha.anio),tipo:ficha.tipo,pagina:'1',limite:'100'});api('/documentos?'+q,{signal:c.signal}).then(r=>setCoincidencias(r.items.filter(d=>d.id!==doc.id && (d.ficha.siglas||'').toLowerCase()===(ficha.siglas||'').trim().toLowerCase()))).catch(()=>{if(!c.signal.aborted)setCoincidencias([]);});},250);
+    // Mismo código entre los aprobados y también entre los otros PDF pendientes (el mismo papel escaneado dos veces).
+    const timer=setTimeout(()=>{const q=new URLSearchParams({numero:ficha.numero,anio:String(ficha.anio),tipo:ficha.tipo,pagina:'1',limite:'100'});
+      const mismas=d=>d.id!==doc.id && (d.ficha.siglas||'').replace(/[\s.]/g,'').toLowerCase()===(ficha.siglas||'').replace(/[\s.]/g,'').toLowerCase();
+      Promise.all([api('/documentos?'+q,{signal:c.signal}),api('/documentos?'+q+'&estado=pendiente',{signal:c.signal}).catch(()=>({items:[]}))])
+        .then(([aprobados,pendientes])=>{const vistos=new Set(aprobados.items.map(d=>d.id));
+          setCoincidencias([...aprobados.items,...(pendientes.items||pendientes).filter(d=>!vistos.has(d.id)).map(d=>({...d,estado:'pendiente'}))].filter(mismas));})
+        .catch(()=>{if(!c.signal.aborted)setCoincidencias([]);});},250);
     return ()=>{clearTimeout(timer);c.abort();};
   },[ficha.tipo,ficha.numero,ficha.anio,ficha.siglas,doc.id]);
   async function aprobar(event) {
@@ -728,8 +504,8 @@ function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar, 
       </div>}
       <Historial api={api} id={doc.id} />
       {coincidencias.length > 0 && <div className="aviso aviso-duplicado" role="status">
-        <strong>Ya existe un documento con este código.</strong>
-        {coincidencias.map(item => <p key={item.id}>{item.nombre ? <b>{item.nombre}</b> : null} {item.ficha.asunto} <button type="button" onClick={() => abrir(item)}>Ver registro</button></p>)}
+        <strong>{coincidencias.some(c => c.estado !== 'pendiente') ? 'Ya existe un documento archivado con este código.' : 'Otro PDF pendiente tiene este mismo código.'}</strong>
+        {coincidencias.map(item => <p key={item.id}>{item.estado === 'pendiente' && <span className="chip-estado-pendiente">Pendiente</span>}{item.nombre ? <b>{item.nombre}</b> : <b>{item.original}</b>} {item.ficha.asunto} <button type="button" onClick={() => abrir(item)}>Ver registro</button></p>)}
         {puedeAprobar && doc.estado === 'pendiente' && eliminarDuplicado && <>
           <p className="suave">Si es el mismo papel escaneado otra vez, retíralo: va a la papelera (se puede restaurar) y se abre el siguiente por revisar.</p>
           <button type="button" className="boton-eliminar-duplicado" disabled={busy} onClick={() => eliminarDuplicado(doc, coincidencias[0])}>
@@ -779,6 +555,7 @@ function ListaArchivos({ filas, vacio, compacta = false, ocupado = false }) {
           {fila.sugerencia && <small>Nombre sugerido: {fila.sugerencia}</small>}
           {fila.detalle && <small className={compacta ? 'motivo-pendiente' : undefined}>{compacta && <strong>Por qué no se archivó: </strong>}{fila.detalle}</small>}
           {fila.error && <small className="archivo-error">{fila.error}</small>}
+          {fila.aviso && <span className="chip-duplicado"><Icono nombre="content_copy" />{fila.aviso}</span>}
         </div>
         {!compacta && <span className={'archivo-estado ' + fila.estado}>{fila.etiqueta}</span>}
         {(fila.ver || fila.abrir || fila.eliminar) && <div className="acciones archivo-acciones">
@@ -828,25 +605,24 @@ function ResultadoLote({ lote, total, procesando, abrir }) {
   </section>;
 }
 
-function Pendientes({ documentos, ver, revisar, eliminar, clasificar, procesando, vacio = 'No hay PDF pendientes en esta carpeta.' }) {
+function Pendientes({ documentos, ver, revisar, eliminar, clasificar, aprobarCompletas, duplicados, procesando, vacio = 'No hay PDF pendientes en esta carpeta.' }) {
   const [consulta, setConsulta] = useState('');
   const normalizarTexto = valor => String(valor || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
   const filtrados = documentos.filter(doc => normalizarTexto(doc.origen + ' ' + doc.original).includes(normalizarTexto(consulta.trim())));
   return <section className="panel panel-carga panel-pendientes" tabIndex={-1} aria-label="Documentos pendientes de revisión">
     <div className="fila"><h2>Pendientes de revisión</h2><div className="acciones"><small>{documentos.length} PDF</small>
       {clasificar && documentos.length > 0 && <button type="button" disabled={procesando} onClick={clasificar}>Clasificar pendientes</button>}
+      {aprobarCompletas && documentos.length > 0 && <button type="button" className="boton-aprobar-completas" disabled={procesando} onClick={aprobarCompletas}><Icono nombre="done_all" />Aprobar completas</button>}
     </div></div>
     {documentos.length > 0 && <div className="buscar-pendientes"><Icono nombre="search" /><input type="search" aria-label="Buscar PDF pendiente" placeholder="Buscar un PDF pendiente…" value={consulta} onChange={e => setConsulta(e.target.value)} /><small role="status">{filtrados.length} de {documentos.length}</small></div>}
     <ListaArchivos key={consulta} compacta vacio={consulta ? 'No hay documentos que coincidan con la búsqueda.' : vacio} filas={filtrados.map(doc => ({
       id: doc.id, origen: doc.origen, estado: 'nuevo', etiqueta: 'Pendiente', detalle: doc.motivo_revision, sugerencia: doc.sugerencia_nombre?.nombre,
       ver: () => ver(doc), accion: 'Revisar', abrir: () => revisar(doc), eliminar: eliminar ? () => eliminar(doc) : null,
+      aviso: duplicados?.has(doc.id) ? 'Posible duplicado: otro PDF tiene el mismo código' : null,
     }))} />
   </section>;
 }
 
-function Icono({ nombre }) {
-  return <span className="material-symbols-outlined" aria-hidden="true">{nombre}</span>;
-}
 
 function App() {
   const [user, setUser] = useState(undefined);
@@ -966,6 +742,26 @@ Irá a la papelera (el administrador puede restaurarlo) y se abrirá el siguient
       recargar().catch(() => {});
     } catch (e) { setError(e.message); } finally { setEliminando(false); }
   }
+  // Pendientes que repiten el código de otra ficha: se marcan en la lista para retirarlos como duplicados.
+  const [duplicadosPendientes, setDuplicadosPendientes] = useState(new Set());
+  useEffect(() => {
+    if (!sesion || !user || !['revisor', 'admin'].includes(user.rol) || !pendientes.length) { setDuplicadosPendientes(new Set()); return; }
+    const control = new AbortController();
+    api('/documentos/pendientes/duplicados', { signal: control.signal }).then(r => setDuplicadosPendientes(new Set(r.ids))).catch(() => {});
+    return () => control.abort();
+  }, [sesion, user?.rol, pendientes.length]);
+  async function aprobarCompletas() {
+    setError(''); setAviso('');
+    try {
+      const vista = await api('/documentos/aprobar-completas', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ aplicar: false }) });
+      const otras = Object.entries(vista.revisar).map(([motivo, n]) => `• ${n}: ${motivo}`).join('\n');
+      if (!vista.aprobables) { setAviso('No hay fichas completas para aprobar en bloque. Todas tienen algún dato por revisar.'); return; }
+      if (!window.confirm(`Se aprobarán ${vista.aprobables} de ${vista.total} fichas pendientes: tienen todos los datos y ninguno marcado para revisar.\n\nQuedan para revisar a mano:\n${otras || '• ninguna'}\n\n¿Aprobarlas ahora?`)) return;
+      const r = await api('/documentos/aprobar-completas', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ aplicar: true }) });
+      setAviso(r.mensaje);
+      await recargar();
+    } catch (e) { setError(e.message); }
+  }
   async function recargar() {
     const [aprobados, porRevisar] = await Promise.all([
       api('/resumen'), api('/documentos?estado=pendiente'),
@@ -1078,6 +874,19 @@ Irá a la papelera (el administrador puede restaurarlo) y se abrirá el siguient
   function olvidarRecientes() {
     setRecientes([]);
     try { localStorage.removeItem('archivo-busquedas-recientes:' + (user?.uid || '')); } catch { /* sin almacenamiento */ }
+  }
+  async function descargarReporte(formato) {
+    const { anio, tipo, movimiento, desde, hasta } = criteriosParaServidor(filtros);
+    const q = new URLSearchParams(Object.entries({ formato, anio, tipo, movimiento, desde, hasta }).filter(([, v]) => v));
+    setError('');
+    try {
+      const r = await fetch('/api/operaciones/reporte?' + q, { credentials: 'same-origin' });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || 'No se pudo generar el reporte.');
+      const url = URL.createObjectURL(await r.blob());
+      const enlace = Object.assign(document.createElement('a'), { href: url, download: `archivo-gerencia${anio ? '-' + anio : ''}.${formato}` });
+      document.body.append(enlace); enlace.click(); enlace.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) { setError(e.message); }
   }
   function limpiarBusqueda() {
     consultaActual.current?.abort();
@@ -1439,9 +1248,17 @@ Irá a la papelera (el administrador puede restaurarlo) y se abrirá el siguient
           </fieldset>
           </details>
         </form>
+        {['admin', 'revisor'].includes(user.rol) && <div className="descargar-reporte">
+          <span><Icono nombre="download" /><span><strong>Descargar estos documentos</strong><small>Usa el año, tipo, movimiento y fechas elegidos (no el texto buscado).</small></span></span>
+          <div className="acciones">{[['xlsx', 'Excel', 'table_view'], ['pdf', 'PDF', 'picture_as_pdf'], ['csv', 'CSV', 'description']].map(([formato, texto, icono]) =>
+            <button key={formato} type="button" disabled={Boolean(errorFechas)} onClick={() => descargarReporte(formato)}><Icono nombre={icono} />{texto}</button>)}</div>
+        </div>}
         {buscando ? <p role="status">Buscando documentos…</p> :
           <ResultadosBusqueda key={versionBusqueda} docs={resultados?.items ?? docs} servidor={resultados?.items ? resultados : null} alPagina={pagina=>consultar(filtros,pagina)} ocupado={buscando} abrir={setVisor} carpeta={abrirCarpeta} resaltar={resultados?.items && !filtros.rol ? palabrasResaltables(filtros.q) : null} />}
       </>}
+      {sesion && pantalla === 'inicio' && vistaInicio === 'carpetas' && puede('aprobar') && niveles.length === 0 && <details className="ubicacion-en-carpetas">
+        <summary><Icono nombre="inventory_2" />Asignar ubicación física a un grupo de documentos</summary>
+        <UbicacionEnBloque api={api} tipos={tipos} anios={anios.filter(a => a <= anioActual)} /></details>}
       {sesion && pantalla === 'inicio' && vistaInicio === 'carpetas' && <>
       <div className="herramientas-anios">
         <label className="selector-anio">Abrir año
@@ -1549,7 +1366,8 @@ Irá a la papelera (el administrador puede restaurarlo) y se abrirá el siguient
           {puede('cargar') && <ProteccionInterfaz><CargasServidor api={api} actualizar={recargar} version={carga.id} /></ProteccionInterfaz>}
           <ProteccionInterfaz><Pendientes eliminar={puede('aprobar') ? eliminarPendiente : undefined} documentos={pendientes} ver={setVisor} revisar={abrirDesdeCarga}
             vacio="Estás al día. Aquí aparecerán los documentos que necesitan revisión."
-            clasificar={puede('aprobar') ? clasificarPendientes : undefined} procesando={procesando} /></ProteccionInterfaz>
+            clasificar={puede('aprobar') ? clasificarPendientes : undefined} aprobarCompletas={puede('aprobar') ? aprobarCompletas : undefined}
+            duplicados={duplicadosPendientes} procesando={procesando} /></ProteccionInterfaz>
         </div>
       </>}
       {sesion && pantalla === 'perfil' && <Perfil api={api} roles={ROLES} iniciales={iniciales} cambiarClave={() => setCambiandoClave(true)}
