@@ -78,7 +78,6 @@ def inicializar(nombre=None):
                               if not linea.lstrip().startswith(('--', 'USE ')))
     esquema += '\n' + Path(__file__).with_name('gestion_mysql.sql').read_text(encoding='utf-8')
     esquema += '\n' + Path(__file__).with_name('ia_mysql.sql').read_text(encoding='utf-8')
-    esquema += '\n' + (Path(__file__).parent.parent / 'metas_digitalizacion.sql').read_text(encoding='utf-8')
     esquema += '\n' + (Path(__file__).parent.parent / 'operaciones_sistema.sql').read_text(encoding='utf-8')
     with conexion(nombre=nombre) as sql:
         for sentencia in esquema.split(';'):

@@ -539,7 +539,7 @@ class GestionTest(unittest.TestCase):
         self.assertEqual(r.status_code,200,r.text)
         self.assertLessEqual(len(r.json()['items']),1)
         self.assertEqual(self.clientes['admin'].get('/api/salud').status_code,200)
-        self.assertEqual(self.clientes['admin'].post('/api/anios',json={'anio':2027},headers={'Origin':'https://no-autorizado.local'}).status_code,403)
+        self.assertEqual(self.clientes['admin'].post('/api/documentos/aprobar-completas',json={},headers={'Origin':'https://no-autorizado.local'}).status_code,403)
         self.assertEqual(self.clientes['admin'].get('/api/no-existe').status_code,404)
         texto=json.dumps(self.clientes['admin'].get('/api/gestion/auditoria').json())
         self.assertNotIn('ClaveNueva123',texto)
@@ -841,8 +841,6 @@ class GestionTest(unittest.TestCase):
         maximo=date.today().year+1
         self.assertEqual(self.aprobar(doc,anio=2099,fecha=None).status_code,422)
         self.assertEqual(self.aprobar(doc,anio=2024,fecha='2099-01-01').status_code,422)
-        self.assertEqual(self.clientes['admin'].post('/api/anios',json={'anio':maximo+1}).status_code,422)
-        self.assertEqual(self.clientes['registro'].post('/api/anios',json={'anio':2025}).status_code,403)
         sesion=self.clientes['consulta'].get('/api/sesion').json()
         self.assertIn('Resolución',sesion['tipos']); self.assertNotIn('Resolucion',sesion['tipos']); self.assertNotIn('Otros',sesion['tipos'])
         self.assertEqual(sesion['anio_maximo'],maximo)
@@ -1032,6 +1030,47 @@ class GestionTest(unittest.TestCase):
         self.assertEqual((ficha['tipo'],ficha['numero'],ficha['fecha'],ficha['anio']),
                          ('Solicitud de modificación del cuadro multianual de necesidades','0799','2025-08-29',2025))
         self.assertNotIn('siglas',ficha)
+
+    def test_32g_nombre_sin_titulos_ilegibles(self):
+        from titulos import titulo_legible
+        from nombres import sugerencia_nombre
+        from lectura import orden_sin_titulo
+        basura = 'F % % * * *+(ONCE MIL OCBOCIENTOS NOVENTA Y DOS Y 00/100 SOLES) * + x + 2% + |'
+        self.assertFalse(titulo_legible(basura))
+        for real in ('CARTA N° 095-2025-MDT/GM', 'CERTIFICADO DOMICILIARIO', 'RESOLUCIÓN DE GERENCIA MUNICIPAL N° 120-2024-MDT/GM'):
+            self.assertTrue(titulo_legible(real), real)
+        # Orden del SIGA con la franja del título cortada: se reconoce por su formato y el nombre no usa la basura.
+        texto = ('N* Exp, SIAF : 0000000072 =\nUNIDAD EJECUTORA —: 009 MUNICIPALIDAD DISTRITAL DE TAMBURCO 2025\n'
+                 '1. DATOS DEL PROVEEDOR 2. CONDICIONES GENERALES\nSeñor(es): MADERA DORADO JERICO N* Cuadro Adquisic: 000038\n'
+                 'Concepto : SERVICIO DE PERSONAL COMO JEFE DE LA UNIDAD DE CONTABILIDAD\n' + basura + '\n-El Proveedor debe adjuntar la copia de la O/ S\n')
+        ficha = {'tipo': 'Carta', 'anio': 2025, 'asunto': 'SERVICIO DE PERSONAL COMO JEFE DE LA UNIDAD DE CONTABILIDAD'}
+        evidencia = {'titulo_documento': {'linea': basura, 'pagina': 1}}
+        orden_sin_titulo(ficha, evidencia, [texto])
+        self.assertEqual(ficha['tipo'], 'Orden de servicio'); self.assertTrue(evidencia['tipo']['requiere_revision'])
+        self.assertEqual(sugerencia_nombre({'ficha': ficha, 'evidencia': {'titulo_documento': {'linea': basura}}})['nombre'],
+                         'ORDEN DE SERVICIO S-N 2025 - SERVICIO DE PERSONAL COMO JEFE DE LA UNIDAD DE CONTABILIDAD.pdf')
+        # Asunto dañado por el OCR: el nombre queda solo con el tipo y el año.
+        dañado = {'tipo': 'Carta', 'anio': 2025, 'asunto': 'REMITO CUNFURMIDAU DE SERVICIOS NEFERTIAMAa mirámiur ao nf aan muo'}
+        self.assertEqual(sugerencia_nombre({'ficha': dañado, 'evidencia': {}})['nombre'], 'CARTA S-N 2025.pdf')
+        # Un asunto con «/» o «:» no rompe el nombre (antes hacía fallar la lista de pendientes).
+        con_barra = {'tipo': 'Orden de servicio', 'anio': 2025, 'asunto': 'PAGO S/ 1692.00: SERVICIO'}
+        self.assertEqual(sugerencia_nombre({'ficha': con_barra, 'evidencia': {}})['nombre'], 'ORDEN DE SERVICIO S-N 2025 - PAGO S- 1692.00- SERVICIO.pdf')
+
+    def test_32h_declaracion_jurada_sin_numero(self):
+        from lectura import completar_desde_archivo, sugerir
+        from nombres import sugerencia_nombre
+        texto = ('de la Economía Peruana”\n\nDECLARACIÓN JURADA\nSeñores:\n\nMUNICIPALIDAD DISTRITAL DE TAMBURCO\n'
+                 'Yo:....Jerito.... VÁ 2 dera Desred.o Con DNIN?....18< F3£5Sg,\n\nDeclaro bajo juramento: A\n'
+                 '“Año de la Recuperación y Consolidación\n2.- Conocer, aceptar y someterme a los Términos de Referencia de la presente contratación del Servicio.\n')
+        ficha, ev = sugerir([texto])
+        ficha, ev = completar_desde_archivo(ficha, ev, 'Scan20261201113725_3.pdf', 'CONFORMIDAD/Scan20261201113725_3.pdf', [texto])
+        self.assertEqual((ficha['tipo'], ficha['numero'], ficha['anio'], ficha['destinatario'], ficha['movimiento']),
+                         ('Declaración jurada', 'S/N', 2025, 'Municipalidad Distrital de Tamburco', 'Recibido'))
+        self.assertNotIn('remitente', ficha)  # el nombre escrito a mano no se adivina con el OCR solo
+        self.assertTrue(sugerencia_nombre({'ficha': ficha, 'evidencia': ev})['nombre'].startswith('DECLARACIÓN JURADA S-N 2025'))
+        # «S/N» es un número válido para aprobar y no cuenta como código repetido.
+        self.assertEqual(sistema.Ficha(tipo='Carta', numero='S/N', anio=2025, asunto='x', movimiento='Recibido').numero, 'S/N')
+        self.assertIsNone(sistema.clave_codigo({'tipo': 'Declaración jurada', 'numero': 'S/N', 'anio': 2025}))
 
     def test_33_ordenes_y_anexos_del_siga(self):
         from lectura import completar_desde_archivo
@@ -1256,14 +1295,18 @@ class GestionTest(unittest.TestCase):
         duplicados = set(c.get('/api/documentos/pendientes/duplicados').json()['ids'])
         self.assertTrue({subidos['dup-a']['id'], subidos['dup-b']['id']} <= duplicados)
         self.assertNotIn(subidos['unica']['id'], duplicados)
-        vista = c.post('/api/documentos/aprobar-completas', json={'aplicar': False}).json()
+        # Sin retirar copias, los dos con el mismo código quedan como posibles duplicados.
+        vista = c.post('/api/documentos/aprobar-completas', json={'aplicar': False, 'retirar_duplicados': False}).json()
         self.assertGreaterEqual(vista['aprobables'], 1); self.assertGreaterEqual(vista['revisar'].get('posible duplicado', 0), 2)
+        # Con la opción por defecto, la segunda copia (mismo código, fecha y asunto) va a la papelera y la otra se aprueba.
+        vista = c.post('/api/documentos/aprobar-completas', json={'aplicar': False}).json()
+        self.assertGreaterEqual(vista['copias'], 1)
         self.assertEqual(c.get('/api/documentos/' + subidos['unica']['id']).json()['estado'], 'pendiente')  # la vista previa no cambia nada
         r = c.post('/api/documentos/aprobar-completas', json={'aplicar': True}).json()
-        self.assertGreaterEqual(r['aprobadas'], 1)
+        self.assertGreaterEqual(r['aprobadas'], 2); self.assertGreaterEqual(r['retiradas'], 1)
         self.assertEqual(c.get('/api/documentos/' + subidos['unica']['id']).json()['estado'], 'aprobado')
-        for clave in ('dup-a', 'dup-b'):
-            self.assertEqual(c.get('/api/documentos/' + subidos[clave]['id']).json()['estado'], 'pendiente')
+        estados = sorted(c.get('/api/documentos/' + subidos[k]['id']).json().get('estado', 'eliminado') for k in ('dup-a', 'dup-b'))
+        self.assertEqual(estados[0], 'aprobado')
         # Reportes de documentos: solo revisor y administrador, en los tres formatos.
         self.assertEqual(self.clientes['consulta'].get('/api/operaciones/reporte').status_code, 403)
         for formato, inicio in (('xlsx', b'PK'), ('pdf', b'%PDF'), ('csv', b'\xef\xbb\xbfDocumento')):
@@ -1498,14 +1541,16 @@ class GestionTest(unittest.TestCase):
         for cliente in cls.clientes.values(): cliente.close()
 
 
+def tearDownModule():
+    """Al terminar (con «python test_gestion.py» o con «python -m unittest»): borra solo las bases creadas
+    en ESTA ejecución, con prefijo de pruebas, y la carpeta temporal."""
+    with conexion(base=False) as sql:
+        for nombre in (BASE_RESTAURADA, BASE_PRUEBA):
+            assert nombre.startswith('archivo_test_') and len(nombre) < 64
+            sql.execute(f'DROP DATABASE IF EXISTS `{nombre}`')
+    TEMPORAL.cleanup()
+
+
 if __name__ == '__main__':
-    try:
-        resultado=unittest.main(exit=False,verbosity=2).result
-    finally:
-        # Solo se eliminan bases creadas en ESTA ejecución y con prefijo de pruebas.
-        with conexion(base=False) as sql:
-            for nombre in (BASE_RESTAURADA,BASE_PRUEBA):
-                assert nombre.startswith('archivo_test_') and len(nombre)<64
-                sql.execute(f'DROP DATABASE IF EXISTS `{nombre}`')
-        TEMPORAL.cleanup()
+    resultado = unittest.main(exit=False, verbosity=2).result
     raise SystemExit(0 if resultado.wasSuccessful() else 1)

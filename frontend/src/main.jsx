@@ -414,7 +414,7 @@ function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar, 
   const evidencia = lectura.documento.evidencia[campo];
   const [coincidencias,setCoincidencias]=useState([]);
   useEffect(()=>{
-    if(!ficha.tipo || !ficha.numero || !ficha.anio){setCoincidencias([]);return;}
+    if(!ficha.tipo || !ficha.numero || !ficha.anio || String(ficha.numero).toUpperCase()==='S/N'){setCoincidencias([]);return;}
     const c=new AbortController();
     // Mismo código entre los aprobados y también entre los otros PDF pendientes (el mismo papel escaneado dos veces).
     const timer=setTimeout(()=>{const q=new URLSearchParams({numero:ficha.numero,anio:String(ficha.anio),tipo:ficha.tipo,pagina:'1',limite:'100'});
@@ -485,7 +485,7 @@ function Revision({ doc, docs, abrir, puedeAprobar, puedeEditarNombre, guardar, 
               <button type="button" onClick={()=>{setCampo('asunto');setPaginaIA(lectura.documento.evidencia.asunto?.pagina || 1);}}>Verificar asunto en el PDF</button>
               {!ficha.asunto && <button type="button" disabled={busy || lectura.estado==='leyendo'} onClick={()=>{editados.current.delete('asunto');setIntento(n=>n+1);}}>Volver a reconocer el asunto</button>}
             </div></> : key === 'destinatario' && (ficha.destinatario || '').includes('; ') ? <><textarea {...props} rows={Math.min(8, (ficha.destinatario || '').split('; ').length + 1)} maxLength={2000} /><small className="suave">{(ficha.destinatario || '').split('; ').length} destinatarios, separados por «; ».</small></> : choices ? <select {...props}><option value="">Seleccionar</option>{choices.map(value => <option key={value}>{value}</option>)}</select>
-            : <input {...props} type={key === 'fecha' ? 'date' : key === 'anio' ? 'number' : 'text'} min={key === 'anio' ? anioMinimo || 2023 : undefined} max={key === 'anio' ? anioMaximo || new Date().getFullYear() + 1 : key === 'fecha' ? `${anioMaximo || new Date().getFullYear() + 1}-12-31` : undefined} step={key === 'anio' ? 1 : undefined} placeholder={key === 'anio' ? 'Año del documento' : key === 'ubicacion_fisica' ? 'Indica estante, caja o archivador' : key === 'presentado_por' ? 'Solo si consta en el documento o cargo' : 'Sin dato legible en el documento'} pattern={key === 'numero' ? '[0-9]{1,8}(-[A-Za-z]{1,4})?' : undefined} />}
+            : <input {...props} type={key === 'fecha' ? 'date' : key === 'anio' ? 'number' : 'text'} min={key === 'anio' ? anioMinimo || 2023 : undefined} max={key === 'anio' ? anioMaximo || new Date().getFullYear() + 1 : key === 'fecha' ? `${anioMaximo || new Date().getFullYear() + 1}-12-31` : undefined} step={key === 'anio' ? 1 : undefined} placeholder={key === 'anio' ? 'Año del documento' : key === 'ubicacion_fisica' ? 'Indica estante, caja o archivador' : key === 'presentado_por' ? 'Solo si consta en el documento o cargo' : 'Sin dato legible en el documento'} pattern={key === 'numero' ? '([0-9]{1,8}(-[A-Za-z]{1,4})?|S/N)' : undefined} title={key === 'numero' ? 'Número del documento, por ejemplo 054 o 054-A. Si el documento no tiene número, escribe S/N.' : undefined} />}
           {['fecha','remitente','destinatario','presentado_por','ubicacion_fisica'].includes(key) && <small className="suave">{lectura.documento.evidencia[key] ? (lectura.documento.evidencia[key].no_identificado ? lectura.documento.evidencia[key].linea : `Fuente: ${lectura.documento.evidencia[key].origen || 'Texto del PDF'} · Página ${lectura.documento.evidencia[key].pagina || 1}`) : key === 'fecha' ? 'No se encontró una fecha legible en el PDF. Complétala desde el cargo o el expediente, o déjala vacía.' : key === 'ubicacion_fisica' ? 'No consta en el PDF. Selecciona una ubicación del archivo físico.' : key === 'presentado_por' ? 'Solo se completa si el documento identifica expresamente al presentante.' : 'No se encontró una persona o dependencia identificable en el documento.'}</small>}
           {key === 'numero' && lectura.documento.evidencia.numero?.validacion === 'consenso_ocr' && <small className="suave">Encabezado comprobado con {lectura.documento.evidencia.numero.lecturas} lecturas OCR. Puedes contrastarlo seleccionando este campo.</small>}
           {key === 'movimiento' && <small className="suave">Respecto a Gerencia Municipal. {lectura.documento.evidencia.movimiento?.origen || 'Confirma quién emite y quién recibe.'}</small>}
@@ -642,9 +642,6 @@ function App() {
   const [cargandoCarpeta,setCargandoCarpeta]=useState(false);
   const [pendientes, setPendientes] = useState([]);
   const [aniosGuardados, setAniosGuardados] = useState([]);
-  const [creandoAnio, setCreandoAnio] = useState(false);
-  const [nuevoAnio, setNuevoAnio] = useState('');
-  const [guardandoAnio, setGuardandoAnio] = useState(false);
   const anioActual = new Date().getFullYear();
   const anios = [...new Set([
     ...aniosGuardados,
@@ -755,8 +752,9 @@ Irá a la papelera (el administrador puede restaurarlo) y se abrirá el siguient
     try {
       const vista = await api('/documentos/aprobar-completas', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ aplicar: false }) });
       const otras = Object.entries(vista.revisar).map(([motivo, n]) => `• ${n}: ${motivo}`).join('\n');
-      if (!vista.aprobables) { setAviso('No hay fichas completas para aprobar en bloque. Todas tienen algún dato por revisar.'); return; }
-      if (!window.confirm(`Se aprobarán ${vista.aprobables} de ${vista.total} fichas pendientes: tienen todos los datos y ninguno marcado para revisar.\n\nQuedan para revisar a mano:\n${otras || '• ninguna'}\n\n¿Aprobarlas ahora?`)) return;
+      if (!vista.aprobables && !vista.copias) { setAviso('No hay fichas completas para aprobar en bloque. Todas tienen algún dato por revisar.'); return; }
+      const copias = vista.copias ? `\n\nAdemás, ${vista.copias} PDF son copias del mismo papel (mismo código, fecha y asunto que otro documento): irán a la papelera, de donde se pueden restaurar.` : '';
+      if (!window.confirm(`Se aprobarán ${vista.aprobables} de ${vista.total} fichas pendientes: tienen todos los datos y ninguno marcado para revisar.${copias}\n\nQuedan para revisar a mano:\n${otras || '• ninguna'}\n\n¿Continuar?`)) return;
       const r = await api('/documentos/aprobar-completas', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ aplicar: true }) });
       setAviso(r.mensaje);
       await recargar();
@@ -1096,14 +1094,19 @@ Irá a la papelera (el administrador puede restaurarlo) y se abrirá el siguient
     ...gruposCarpeta.map(g => g.carpeta[niveles.length]),
     ...pendientesCarpeta.map(doc => rutaPendiente(doc)[niveles.length]),
   ].filter(Boolean))].sort();
-  const seccionesCarpeta = [
-    [['Años del archivo', anios.map(String)]],
+  // Solo se muestran las carpetas que guardan documentos (archivados o por revisar): nada de carpetas vacías.
+  const documentosEn = item => gruposCarpeta.filter(g => g.carpeta[niveles.length] === item).reduce((n, g) => n + g.cantidad, 0)
+    + pendientesCarpeta.filter(doc => rutaPendiente(doc)[niveles.length] === item).length;
+  const aniosConDocumentos = anios.filter(anio => resumenArchivo.grupos.some(g => String(g.anio) === String(anio) && g.cantidad > 0)
+    || pendientes.some(doc => String(doc.ficha?.anio) === String(anio)));
+  const seccionesCarpeta = ([
+    [['Años del archivo', aniosConDocumentos.map(String)]],
     [
       ...seccionesDocumentales.map(([titulo, carpetas]) => [titulo, carpetas.map(([clave]) => clave)]),
       ['Otros tipos documentales', [...new Set(['Otro', ...tipos.filter(tipo => !etiquetasCarpeta.has(tipo)), ...subcarpetasDetectadas.filter(tipo => !etiquetasCarpeta.has(tipo))])]],
     ],
     [['Movimiento documental', ['Emitidos', 'Recibidos']]],
-  ][niveles.length] || [];
+  ][niveles.length] || []).map(([titulo, carpetas]) => [titulo, carpetas.filter(item => documentosEn(item) > 0)]).filter(([, carpetas]) => carpetas.length);
 
   return <>
     <a className="saltar-contenido" href="#contenido-principal">Ir al contenido</a>
@@ -1263,21 +1266,9 @@ Irá a la papelera (el administrador puede restaurarlo) y se abrirá el siguient
       <div className="herramientas-anios">
         <label className="selector-anio">Abrir año
           <select aria-label="Seleccionar año del archivo" value={pantalla === 'inicio' && vistaInicio === 'carpetas' ? niveles[0] || '' : ''} onChange={e => { if (e.target.value) abrirCarpeta([e.target.value]); }}>
-            <option value="">Seleccionar año</option>{anios.map(anio => <option key={anio} value={anio}>{anio}</option>)}
+            <option value="">Seleccionar año</option>{aniosConDocumentos.map(anio => <option key={anio} value={anio}>{anio}</option>)}
           </select>
         </label>
-        {puede('aprobar') && <button type="button" className="crear-anio" onClick={() => { setCreandoAnio(!creandoAnio); setNuevoAnio(String(Math.max(anioActual, ...anios) + 1)); }}><Icono nombre="add" />Crear año</button>}
-        {creandoAnio && <form className="formulario-anio" onSubmit={async event => {
-          event.preventDefault(); setGuardandoAnio(true); setError('');
-          try {
-            const resultado = await api('/anios', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ anio: Number(nuevoAnio) }) });
-            setAniosGuardados(actuales => [...new Set([...actuales, resultado.anio])]);
-            setCreandoAnio(false); abrirCarpeta([String(resultado.anio)]);
-          } catch (err) { setError(err.status === 404 ? 'Reinicia el backend para activar la opción Crear año.' : err.message); } finally { setGuardandoAnio(false); }
-        }}>
-          <label>Nuevo año<input type="number" min={sesion.anio_minimo || 2023} max={sesion.anio_maximo || anioActual + 1} step="1" required value={nuevoAnio} onChange={e => setNuevoAnio(e.target.value)} disabled={guardandoAnio} /></label>
-          <div className="acciones"><button type="submit" disabled={guardandoAnio}>{guardandoAnio ? 'Guardando…' : 'Guardar'}</button><button type="button" disabled={guardandoAnio} onClick={() => setCreandoAnio(false)}>Cancelar</button></div>
-        </form>}
       </div>
 
         <h2 className="inicio-subtitulo">Explorar carpetas</h2>

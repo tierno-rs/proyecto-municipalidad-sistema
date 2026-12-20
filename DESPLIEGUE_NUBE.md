@@ -1,5 +1,7 @@
 # Subir el Archivo Digital de Gerencia a la nube
 
+> **¿Oracle Cloud gratis?** Sigue la guía paso a paso [docs/SUBIR-A-ORACLE.md](docs/SUBIR-A-ORACLE.md).
+
 El sistema corre en **un servidor Linux siempre encendido** (VM o VPS) con Docker. No sirve un servicio que se
 apaga solo o que abre varias copias (Cloud Run, Lambda, Heroku con varios dynos): la cola de OCR y los respaldos
 automáticos viven dentro del proceso del backend.
@@ -10,7 +12,7 @@ automáticos viven dentro del proceso del backend.
 |---|---|---|
 | CPU | 2 vCPU | 4 vCPU o GPU |
 | RAM | 4 GB | 16 GB |
-| Disco | 40 GB (hoy: 2,3 GB de PDF + base + respaldos) | 60 GB |
+| Disco | 100 GB (hoy: 4,9 GB de PDF; cada respaldo, unos 4 GB) | 150 GB |
 | Sistema | Ubuntu 22.04/24.04 con Docker y el plugin `docker compose` | igual |
 
 Abre solo los puertos **22** (SSH), **80** y **443**. Crea un registro DNS **A** del dominio (por ejemplo

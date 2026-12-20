@@ -1,33 +1,5 @@
 -- Ampliación compatible con MariaDB de XAMPP. No borra registros existentes.
 CREATE INDEX IF NOT EXISTS idx_documentos_filtros ON documentos (estado,anio,tipo,movimiento);
-CREATE TABLE IF NOT EXISTS expedientes (
-    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    codigo VARCHAR(80) NOT NULL UNIQUE,
-    titulo VARCHAR(254) NOT NULL,
-    descripcion TEXT NOT NULL,
-    estado VARCHAR(20) NOT NULL DEFAULT 'pendiente',
-    responsable_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NULL,
-    vence DATE NULL,
-    creado_por CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    version INT NOT NULL DEFAULT 1,
-    creado DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    actualizado DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-    FOREIGN KEY (responsable_id) REFERENCES usuarios(id) ON DELETE RESTRICT,
-    FOREIGN KEY (creado_por) REFERENCES usuarios(id) ON DELETE RESTRICT,
-    INDEX idx_expedientes_plazo (estado,vence)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS expediente_documentos (
-    expediente_id BIGINT UNSIGNED NOT NULL,
-    documento_id CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    PRIMARY KEY (expediente_id,documento_id),
-    FOREIGN KEY (expediente_id) REFERENCES expedientes(id) ON DELETE RESTRICT,
-    FOREIGN KEY (documento_id) REFERENCES documentos(id) ON DELETE RESTRICT
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-ALTER TABLE expedientes ADD COLUMN IF NOT EXISTS cerrado DATETIME NULL;
-ALTER TABLE expedientes ADD COLUMN IF NOT EXISTS motivo_cierre TEXT NULL;
-
 CREATE TABLE IF NOT EXISTS documento_metricas (
     documento_id CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
     creado DATETIME NULL,

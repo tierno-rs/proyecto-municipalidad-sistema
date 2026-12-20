@@ -19,7 +19,7 @@ WORKDIR /app
 COPY backend/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY backend /app/backend
-COPY ampliar_sgd_tamburco.sql metas_digitalizacion.sql operaciones_sistema.sql /app/
+COPY ampliar_sgd_tamburco.sql operaciones_sistema.sql /app/
 COPY --from=web /web/dist /app/frontend/dist
 # Datos persistentes (PDF, cola de carga, respaldos): montar un volumen en /datos.
 RUN mkdir -p /datos /respaldos && chown -R 10001:10001 /datos /respaldos

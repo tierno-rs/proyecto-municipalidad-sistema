@@ -95,7 +95,8 @@ PERMISOS = {
 class Ficha(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     tipo: str
-    numero: str = Field(pattern=r"^\d{1,8}(?:-[A-Za-z]{1,4})?$")
+    # «S/N»: documentos que no llevan número (declaraciones juradas, órdenes con el número cortado en el escaneo).
+    numero: str = Field(pattern=r"^(?:\d{1,8}(?:-[A-Za-z]{1,4})?|S/N)$")
     anio: int = Field(ge=1900, le=9999)
     siglas: str = Field(default="", pattern=r"^[\w./-]{0,60}$")
     fecha: date | None = None
@@ -133,30 +134,11 @@ Usuario = Annotated[dict, Depends(identidad)]
 Movimiento = Literal["", "Recibido", "Emitido"]
 
 
-class NuevoAnio(BaseModel):
-    anio: int
-
-    @field_validator('anio')
-    @classmethod
-    def anio_posible(cls, valor):
-        return validar_anio(valor)
-
-
 @app.get('/api/anios')
 def listar_anios(usuario: Usuario):
     with conexion() as sql:
         sql.execute('SELECT anio FROM anios_archivo ORDER BY anio DESC')
         return [fila['anio'] for fila in sql.fetchall()]
-
-
-@app.post('/api/anios', status_code=201)
-def crear_anio(datos: NuevoAnio, usuario: Usuario):
-    # Crear carpetas de año es una decisión de organización: revisores y administradores.
-    permiso(usuario, 'aprobar')
-    with conexion() as sql:
-        sql.execute('INSERT INTO anios_archivo (anio) VALUES (%s) ON DUPLICATE KEY UPDATE anio=VALUES(anio)', (datos.anio,))
-        auditar(sql, usuario['uid'], 'crear_anio', 'anios_archivo', datos.anio)
-    return {'anio': datos.anio}
 
 
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
@@ -293,7 +275,11 @@ def ficha_publica(doc):
         resultado['ficha'] = ficha = {**ficha, 'tipo': canonico}
     resultado['campos_por_verificar'] = [campo for campo in ('tipo','numero','anio','siglas','fecha','asunto','movimiento','remitente','destinatario') if not ficha.get(campo) or (doc.get('estado')=='pendiente' and resultado.get('evidencia',{}).get(campo,{}).get('requiere_revision'))]
     resultado['discrepancia_fecha'] = bool(ficha.get('fecha') and str(ficha.get('anio')) != str(ficha['fecha'])[:4])
-    resultado['sugerencia_nombre'] = sugerencia_nombre(resultado)
+    try:
+        resultado['sugerencia_nombre'] = sugerencia_nombre(resultado)
+    except ValueError:
+        # Un título o asunto que no sirve como nombre de archivo no debe impedir listar el archivo.
+        resultado['sugerencia_nombre'] = {'nombre': '', 'titulo': '', 'faltantes': [], 'fuente': '', 'requiere_revision': True}
     return resultado
 
 
@@ -519,6 +505,34 @@ def sugerir_pendiente(clave: str, usuario: Usuario, releer: bool = False):
     return guardar_clasificacion(doc, actor=usuario['uid'])["documento"]
 
 
+def proveedor_del_lote(doc, leido):
+    """Quien firma a mano una declaración jurada suele ser el proveedor de la orden escaneada en el mismo lote
+    (Scan…113725_1.pdf es la orden de MADERA DORADO JERICO y Scan…113725_3.pdf su declaración). Compara la
+    lectura dudosa («Jerito… dera Desred.o») con los proveedores de ese lote; devuelve el nombre si uno coincide claro."""
+    import difflib
+    origen = str(doc.get('origen') or '').replace('\\', '/')
+    carpeta, archivo = (origen.rsplit('/', 1) if '/' in origen else ('', origen))
+    serie = re.sub(r'_\d+$', '', Path(archivo).stem)
+    if not serie or serie == Path(archivo).stem:
+        return None
+    patron = (carpeta + '/' if carpeta else '') + serie + '%'
+    with conexion() as sql:
+        sql.execute("SELECT DISTINCT JSON_UNQUOTE(JSON_EXTRACT(datos,'$.ficha.destinatario')) nombre FROM documentos "
+                    "WHERE estado IN ('aprobado','pendiente') AND tipo IN ('Orden de servicio','Orden de compra') "
+                    "AND REPLACE(JSON_UNQUOTE(JSON_EXTRACT(datos,'$.origen')),'\\\\','/') LIKE %s", (patron,))
+        nombres = [f['nombre'] for f in sql.fetchall() if f['nombre'] and f['nombre'] != 'null']
+    letras = [p.lower() for p in re.findall(r'[A-Za-zÁÉÍÓÚÑáéíóúñ]{3,}', leido or '') if p.lower() not in ('con', 'dni', 'yo')]
+    def puntaje(nombre):
+        partes = [p.lower() for p in nombre.split() if len(p) >= 3]
+        if not partes or not letras:
+            return 0
+        return sum(max(difflib.SequenceMatcher(None, parte, l).ratio() for l in letras) for parte in partes) / len(partes)
+    puntajes = sorted(((puntaje(n), n) for n in nombres), reverse=True)
+    if puntajes and puntajes[0][0] >= 0.6 and (len(puntajes) == 1 or puntajes[0][0] - puntajes[1][0] >= 0.15):
+        return puntajes[0][1]
+    return None
+
+
 def preparar_pendiente(doc, releer=False):
     paginas, avisos = doc["paginas"], doc["avisos"]
     falta_titulo = not doc['ficha'].get('tipo') and not doc['evidencia'].get('titulo_documento') and not doc.get('titulo_analizado')
@@ -569,7 +583,22 @@ def preparar_pendiente(doc, releer=False):
         ficha['tipo'] = asegurar_tipo(ficha['tipo']) or ficha['tipo']
     if nuevas_pruebas and nuevas_pruebas.get('numero',{}).get('validacion') and not evidencia.get('numero',{}).get('corregido_por_nombre'):
         evidencia['numero'].update({k:v for k,v in nuevas_pruebas['numero'].items() if k in ('validacion','lecturas','origen','requiere_revision')})
+    # Correcciones verificadas (de una persona o de un lote de corrección revisado en la imagen): la relectura
+    # del PDF no las cambia. Sin esto, abrir la ficha devolvía «058» a «038» leído otra vez por el OCR.
+    fijados = {campo: (doc['ficha'].get(campo), e) for campo, e in doc['evidencia'].items()
+               if isinstance(e, dict) and e.get('fijado') and campo in doc['ficha']}
     doc.update(ficha={**doc["ficha"], **ficha}, evidencia={**doc["evidencia"], **evidencia}, paginas=paginas, avisos=avisos)
+    for campo, (valor, prueba) in fijados.items():
+        doc['ficha'][campo], doc['evidencia'][campo] = valor, prueba
+    if doc['ficha'].get('tipo') == 'Declaración jurada':
+        doc['evidencia'].pop('titulo_documento', None)  # el nombre sale del tipo, el año y el asunto, no de una línea suelta
+    if doc['ficha'].get('tipo') == 'Declaración jurada' and not doc['ficha'].get('remitente') \
+            and (leido := (doc['evidencia'].get('remitente_leido') or {}).get('linea')) and (proveedor := proveedor_del_lote(doc, leido)):
+        doc['ficha']['remitente'] = proveedor
+        doc['evidencia']['remitente'] = {'pagina': 1, 'linea': leido, 'requiere_revision': True,
+                                         'origen': f'Firma a mano parecida al proveedor de la orden del mismo lote de escaneo ({proveedor}); verificar'}
+        if (doc['evidencia'].get('asunto') or {}).get('origen') == 'Tipo y contenido de la declaración':
+            doc['ficha']['asunto'] = f'Declaración jurada del proveedor {proveedor} para la contratación'
     if evidencia.get('tipo', {}).get('origen') == 'Título del documento' and doc['ficha'].get('tipo') in TITULOS_CON_NUMERO_SUELTO:
         doc['evidencia'].pop('titulo_documento', None)  # el nombre sale del tipo y el número («… N° 041-2025»)
     if str(evidencia.get('tipo', {}).get('origen') or '').startswith('Título del formato del SIGA'):
@@ -745,8 +774,8 @@ def aprobar(clave: str, ficha: Ficha, usuario: Usuario):
 def clave_codigo(ficha):
     """Tipo, número (sin ceros a la izquierda), año y siglas normalizados: dos fichas con la misma clave son el mismo documento."""
     numero = str(ficha.get('numero') or '').strip().upper()
-    if not numero or not ficha.get('tipo') or not ficha.get('anio'):
-        return None
+    if not numero or numero == 'S/N' or not ficha.get('tipo') or not ficha.get('anio'):
+        return None  # sin número no hay código que comparar
     return (normalizar(ficha['tipo']), numero.lstrip('0') or '0', int(ficha['anio']),
             re.sub(r'[\s.]', '', str(ficha.get('siglas') or '')).upper())
 
@@ -763,9 +792,66 @@ def duplicados_pendientes(pendientes):
     return {clave: ids for clave, ids in grupos.items() if len(ids) > 1 or clave in aprobados}, aprobados
 
 
+def criterio_del_revisor():
+    """Movimiento que el revisor eligió, por tipo y carpeta, en las fichas ya aprobadas: {(carpeta, tipo): movimiento}.
+    Solo cuenta si hay al menos 5 aprobadas y el 90 % o más coincide (p. ej. órdenes de servicio → Recibido)."""
+    with conexion() as sql:
+        sql.execute("SELECT JSON_UNQUOTE(JSON_EXTRACT(datos,'$.origen')) origen,tipo,movimiento FROM documentos "
+                    "WHERE estado='aprobado' AND movimiento IN ('Emitido','Recibido')")
+        conteo = collections.defaultdict(collections.Counter)
+        for f in sql.fetchall():
+            carpeta = str(f['origen'] or '').replace('\\', '/').rsplit('/', 1)[0] if '/' in str(f['origen'] or '').replace('\\', '/') else ''
+            conteo[(carpeta, f['tipo'])][f['movimiento']] += 1
+    criterio = {}
+    for clave, votos in conteo.items():
+        (movimiento, n), total = votos.most_common(1)[0], sum(votos.values())
+        if total >= 5 and n / total >= 0.9:
+            criterio[clave] = (movimiento, n, total)
+    return criterio
+
+
+def carpeta_de(doc):
+    origen = str(doc.get('origen') or '').replace('\\', '/')
+    return origen.rsplit('/', 1)[0] if '/' in origen else ''
+
+
 class AprobacionEnBloque(BaseModel):
     model_config = ConfigDict(extra='forbid')
     aplicar: bool = False
+    retirar_duplicados: bool = True
+
+
+def huella_contenido(ficha):
+    """Fecha y comienzo del asunto normalizados: con el mismo código, distinguen una copia del mismo papel
+    de un número mal leído (misma «0618» pero otro servicio)."""
+    asunto = re.sub(r'[^a-z0-9]', '', normalizar(str(ficha.get('asunto') or '')))[:20]
+    return (str(ficha.get('fecha') or '')[:10], asunto)
+
+
+def duplicados_exactos(pendientes):
+    """Pendientes que son otra copia del mismo documento: mismo código, misma fecha y mismo asunto que un
+    aprobado, o que otro pendiente (de esos se conserva el primero). {id: descripción del original}."""
+    with conexion() as sql:
+        sql.execute("SELECT id,nombre,tipo,numero,anio,JSON_UNQUOTE(JSON_EXTRACT(datos,'$.ficha.siglas')) siglas,"
+                    "JSON_UNQUOTE(JSON_EXTRACT(datos,'$.ficha.fecha')) fecha,JSON_UNQUOTE(JSON_EXTRACT(datos,'$.ficha.asunto')) asunto "
+                    "FROM documentos WHERE estado='aprobado'")
+        archivados = {}
+        for f in sql.fetchall():
+            ficha = {k: (None if f[k] in (None, 'null') else f[k]) for k in ('tipo', 'numero', 'anio', 'siglas', 'fecha', 'asunto')}
+            if (clave := clave_codigo(ficha)):
+                archivados.setdefault((clave, huella_contenido(ficha)), f"{f['nombre']} ({f['id'][:10]})")
+    copias, vistos = {}, {}
+    for doc in sorted(pendientes, key=lambda d: d['id']):
+        if not (clave := clave_codigo(doc['ficha'])) or not huella_contenido(doc['ficha'])[0]:
+            continue  # sin código o sin fecha no se puede asegurar que sea el mismo papel
+        llave = (clave, huella_contenido(doc['ficha']))
+        if llave in archivados:
+            copias[doc['id']] = archivados[llave]
+        elif llave in vistos:
+            copias[doc['id']] = vistos[llave]
+        else:
+            vistos[llave] = f"{doc.get('nombre') or doc['original']} ({doc['id'][:10]}, pendiente)"
+    return copias
 
 
 @app.post('/api/documentos/aprobar-completas')
@@ -775,13 +861,25 @@ def aprobar_completas(datos: AprobacionEnBloque, usuario: Usuario):
     solo cuenta cuáles y por qué no se aprueban las demás."""
     permiso(usuario, 'aprobar')
     pendientes = list(repo.listar('pendiente', False))
+    copias = duplicados_exactos(pendientes) if datos.retirar_duplicados else {}
+    pendientes = [d for d in pendientes if d['id'] not in copias]
     duplicados, _ = duplicados_pendientes(pendientes)
+    criterio = criterio_del_revisor()
     listas, motivos = [], collections.Counter()
     for doc in pendientes:
         ficha, evidencia = doc.get('ficha') or {}, doc.get('evidencia') or {}
         if doc.get('clasificacion_conflictiva'):
             motivos['clasificación contradictoria'] += 1; continue
-        if any(isinstance(e, dict) and e.get('requiere_revision') for e in evidencia.values()):
+        dudosos = {campo for campo, e in evidencia.items() if isinstance(e, dict) and e.get('requiere_revision')}
+        # Si lo único dudoso es el movimiento y el revisor ya decidió ese tipo en esta carpeta, vale su criterio.
+        if dudosos == {'movimiento'} and (decidido := criterio.get((carpeta_de(doc), ficha.get('tipo')))):
+            movimiento, n, total = decidido
+            ficha = {**ficha, 'movimiento': movimiento}
+            evidencia = {**evidencia, 'movimiento': {**evidencia['movimiento'], 'requiere_revision': False,
+                         'origen': f'Criterio del revisor: {n} de {total} fichas aprobadas de este tipo en esta carpeta son «{movimiento}»'}}
+            doc = {**doc, 'ficha': ficha, 'evidencia': evidencia}
+            dudosos = set()
+        if dudosos:
             motivos['tiene datos marcados para revisar'] += 1; continue
         if (clave := clave_codigo(ficha)) in duplicados:
             motivos['posible duplicado'] += 1; continue
@@ -795,10 +893,17 @@ def aprobar_completas(datos: AprobacionEnBloque, usuario: Usuario):
         if datos_faltantes(candidata, doc):
             motivos['falta la fecha o el destinatario'] += 1; continue
         listas.append((doc, candidata))
-    resumen = {'aprobables': len(listas), 'revisar': dict(motivos), 'total': len(pendientes),
+    resumen = {'aprobables': len(listas), 'revisar': dict(motivos), 'total': len(pendientes) + len(copias), 'copias': len(copias),
                'ejemplos': [d.get('nombre') or d['original'] for d, _ in listas[:5]]}
     if not datos.aplicar:
         return resumen
+    retiradas = 0
+    for clave, original in copias.items():
+        try:
+            eliminar_pendiente(clave, usuario, motivo=f'Copia del mismo documento (código, fecha y asunto): {original}'[:300])
+            retiradas += 1
+        except HTTPException:
+            pass
     aprobadas = 0
     for doc, candidata in listas:
         try:
@@ -807,8 +912,9 @@ def aprobar_completas(datos: AprobacionEnBloque, usuario: Usuario):
             continue
         archivar(doc, candidata, usuario)
         aprobadas += bool(repo.guardar_pendiente(doc, actor=usuario['uid'], motivo=candidata.observacion))
-    return {**resumen, 'aprobadas': aprobadas,
-            'mensaje': f'Se aprobaron {aprobadas} de {len(listas)} fichas completas.' + (' Algunas cambiaron mientras tanto: vuelve a intentarlo.' if aprobadas < len(listas) else '')}
+    return {**resumen, 'aprobadas': aprobadas, 'retiradas': retiradas,
+            'mensaje': f'Se aprobaron {aprobadas} de {len(listas)} fichas completas'
+                       + (f' y se enviaron a la papelera {retiradas} copias repetidas' if retiradas else '') + '.' + (' Algunas cambiaron mientras tanto: vuelve a intentarlo.' if aprobadas < len(listas) else '')}
 
 
 @app.get('/api/documentos/pendientes/duplicados')

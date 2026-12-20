@@ -10,7 +10,7 @@ import unicodedata
 from datetime import date
 from pathlib import Path
 from threading import Lock
-from titulos import desde_pdf, desde_tsv
+from titulos import desde_pdf, desde_tsv, titulo_legible
 
 from personas import normalizar_persona, normalizar_personas
 
@@ -127,7 +127,6 @@ def normalizar(texto):
 NUMERO_MES = {**{mes: i + 1 for i, mes in enumerate(MESES)},
               'setiembre': 9, 'ene': 1, 'feb': 2, 'mar': 3, 'abr': 4, 'may': 5, 'jun': 6, 'jul': 7,
               'ago': 8, 'set': 9, 'sep': 9, 'sept': 9, 'oct': 10, 'nov': 11, 'dic': 12}
-PATRON_MES = "|".join(sorted(NUMERO_MES, key=len, reverse=True))
 
 
 def distancia(a, b):
@@ -1246,7 +1245,7 @@ TITULOS_SIN_CODIGO = (
 # se pueda aprobar sin que el revisor tenga que crearlos a mano.
 TIPOS_RECONOCIDOS = frozenset({*TIPOS_CALIFICADOS, *(tipo for _, tipo in TITULOS_SIN_CODIGO), *TITULOS_CON_NUMERO_SUELTO, 'Correo electrónico',
                                'Pedido de servicio', 'Pedido de compra', 'Orden de servicio', 'Orden de compra',
-                               'Conformidad de servicio', 'Conformidad de compra',
+                               'Conformidad de servicio', 'Conformidad de compra', 'Declaración jurada',
                                'Solicitud de modificación del cuadro multianual de necesidades'})
 
 
@@ -1506,7 +1505,7 @@ def completar_solicitud(ficha, evidencia, paginas):
 
 # «CONFORMIDAD DE SERVICIOS N° 023-2025-MDT/GM», «CONFORMIDAD DE COMPRA N? 004-20235-MDT/6M»: las emite la
 # Gerencia Municipal. El OCR suele dañar el año («20025», «20Z5») y las siglas («MOT/GM», «MDT/6M»).
-CONFORMIDAD = re.compile(r'^\W*CONFORMIDAD\s+DE\s+(SERVICIOS?|COMPRAS?)\s+N(?:RO)?\W{0,4}\s*([0-9OoIlSZD]{1,4})\s*[-–]\s*'
+CONFORMIDAD = re.compile(r'^\W*CONFORMIDAD\s+DE\s+(SERVICIOS?|COMPRAS?)\s+N(?:RO|e(?=\s))?\W{0,4}\s*([0-9OoIlSZD]{1,4})\s*[-–]\s*'
                          r'([0-9OoIlSZ]{4,5})\s*[-–]\s*([A-Z0-9][A-Z0-9/.\- ]{1,14})', re.I | re.M)
 
 
@@ -1531,6 +1530,81 @@ def conciliar_anio_y_fecha(ficha, evidencia):
     else:
         for campo in ('anio', 'fecha'):
             evidencia[campo] = {**evidencia.get(campo, {}), 'requiere_revision': True, 'conflicto_anio': [anio, del_texto]}
+
+
+def orden_sin_titulo(ficha, evidencia, paginas):
+    """Orden del SIGA escaneada sin su franja superior: no se ve «ORDEN DE SERVICIO N°», pero sí su formato
+    (N° Exp. SIAF, «1. DATOS DEL PROVEEDOR / 2. CONDICIONES GENERALES», Concepto). Servicio o compra según
+    la nota «copia de la O/S» u «O/C», la guía de internamiento o el concepto. Se pide verificar."""
+    if not paginas or ficha.get('tipo') not in (None, '', 'Carta', 'Otro') or ficha.get('numero'):
+        return
+    texto = paginas[0][:4000]
+    if not (re.search(r'DATOS\s+DEL\s+PROVEEDOR', texto, re.I) and re.search(r'CONDICIONES\s+GENERALES', texto, re.I)
+            and re.search(r'Exp\W{0,3}\s*SIAF|Cuadro\s+Adquisic', texto, re.I)):
+        return
+    compra = re.search(r'GU[IÍ]A\s+DE\s+INTERNAMIENTO|\bO\s*/\s*C\b|ADQUISICI[OÓ]N', texto, re.I) \
+        and not re.search(r'\bO\s*/\s*S\b|Concepto\s*:\s*SERVICIO', texto, re.I)
+    leido = ficha.get('tipo') or 'sin tipo'
+    ficha['tipo'] = 'Orden de compra' if compra else 'Orden de servicio'
+    evidencia['tipo'] = {'pagina': 1, 'linea': 'Formato de orden del SIGA (DATOS DEL PROVEEDOR / CONDICIONES GENERALES)',
+                         'requiere_revision': True,
+                         'origen': f'El título no se ve en el escaneo: se reconoce por el formato (se había leído «{leido}»); verificar'}
+    ficha.pop('siglas', None); evidencia.pop('siglas', None); evidencia.pop('titulo_documento', None)
+
+
+# Nombre oficial del año en el Perú, impreso en el encabezado: fija el año cuando el documento no tiene código.
+LEMAS_DEL_ANIO = (
+    (r'A[ñn]o\s+de\s+la\s+unidad,?\s+la\s+paz\s+y\s+el\s+desarrollo', 2023),
+    (r'A[ñn]o\s+del\s+Bicentenario,?\s+de\s+la\s+consolidaci[oó]n', 2024),
+    (r'Recuperaci[oó]n\s+y\s+Consolidaci[oó]n', 2025),  # el OCR a veces separa «de la Economía Peruana»
+)
+
+
+def anio_por_lema(texto):
+    plano = ' '.join(str(texto or '').split())
+    for patron, anio in LEMAS_DEL_ANIO:
+        if (m := re.search(patron, plano, re.I)):
+            return anio, m[0]
+    return None, ''
+
+
+def completar_declaracion_jurada(ficha, evidencia, paginas):
+    """«DECLARACIÓN JURADA» de un proveedor o postor: no lleva número (S/N), va dirigida a la municipalidad
+    («Señores: MUNICIPALIDAD DISTRITAL DE TAMBURCO») y la firma quien declara («Yo: …», casi siempre a mano)."""
+    if not paginas or ficha.get('tipo') not in (None, '', 'Carta', 'Otro', 'Acta'):
+        return
+    texto = paginas[0][:3000]
+    if not (titulo := re.search(r'^\W*DECLARACI[OÓ]N\s+JURADA\b[^\n]*', texto, re.I | re.M)):
+        return
+    linea = ' '.join(titulo[0].split())
+    ficha['tipo'] = 'Declaración jurada'
+    evidencia['tipo'] = {'pagina': 1, 'linea': linea, 'origen': 'Título del documento'}
+    if not ficha.get('numero') or not re.search(r'N\W{0,3}\s*\d', linea):
+        ficha['numero'] = 'S/N'
+        evidencia['numero'] = {'pagina': 1, 'linea': linea, 'origen': 'La declaración jurada no tiene número (S/N)'}
+    ficha.pop('siglas', None); evidencia.pop('siglas', None); evidencia.pop('titulo_documento', None)
+    if (destino := re.search(r'Se[ñn]or(?:es|a)?\s*:?\s*\n+\s*([A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ .]{5,80})', texto)):
+        nombre = ' '.join(destino[1].split()).strip(' .')
+        ficha['destinatario'] = 'Municipalidad Distrital de Tamburco' if re.search(r'TAMBURCO', nombre, re.I) else nombre.title()
+        evidencia['destinatario'] = {'pagina': 1, 'linea': ' '.join(destino[0].split()), 'origen': 'Destinatario («Señores:») de la declaración'}
+    if (yo := re.search(r'^\W*Yo\s*:?\s*([^\n]{3,120})', texto, re.I | re.M)):
+        nombre = re.split(r'\bcon\s+DNI|\bDNI\b|,', yo[1], 1, flags=re.I)[0]
+        nombre = ' '.join(re.sub(r'[^A-Za-zÁÉÍÓÚÑáéíóúñ ]', ' ', nombre).split())
+        palabras = [p for p in nombre.split() if len(p) >= 3]
+        # Solo si se lee claro (palabras reales, sin restos de puntos); a mano suele salir ilegible.
+        if len(palabras) >= 2 and all(p[0].isupper() for p in palabras) and not re.search(r'\.{3,}', yo[1]):
+            ficha['remitente'] = nombre.title()
+            evidencia['remitente'] = {'pagina': 1, 'linea': ' '.join(yo[0].split()), 'origen': 'Quien declara («Yo: …»)', 'requiere_revision': True}
+        else:
+            evidencia['remitente_leido'] = {'pagina': 1, 'linea': ' '.join(yo[0].split()), 'origen': 'Nombre escrito a mano: lectura dudosa'}
+    if not ficha.get('anio') and (anio := anio_por_lema(texto))[0]:
+        ficha['anio'] = anio[0]
+        evidencia['anio'] = {'pagina': 1, 'linea': anio[1], 'origen': f'Lema oficial del año {anio[0]} en el encabezado'}
+    ficha['movimiento'] = 'Recibido'
+    evidencia['movimiento'] = {'pagina': 1, 'linea': linea, 'origen': 'La presenta un proveedor o postor a la municipalidad'}
+    if not ficha.get('asunto'):
+        ficha['asunto'] = 'Declaración jurada del proveedor para la contratación' + (f" (servicio)" if re.search(r'del\s+Servicio|orden\s+de\s+compra\s*o\s*servicio', texto, re.I) else '')
+        evidencia['asunto'] = {'pagina': 1, 'linea': linea, 'origen': 'Tipo y contenido de la declaración', 'requiere_revision': True}
 
 
 def completar_conformidad(ficha, evidencia, paginas):
@@ -1728,6 +1802,8 @@ def completar_desde_archivo(ficha, evidencia, original, origen, paginas=(), perm
         evidencia['tipo'] = {'pagina': 1, 'linea': clase[0].strip(), 'origen': 'Título del formato del SIGA'}
     completar_conformidad(ficha, evidencia, paginas)
     completar_solicitud_cmn(ficha, evidencia, paginas)
+    orden_sin_titulo(ficha, evidencia, paginas)
+    completar_declaracion_jurada(ficha, evidencia, paginas)
     completar_por_titulo(ficha, evidencia, original, paginas)
     completar_solicitud(ficha, evidencia, paginas)
     fecha_de_contenido(ficha, evidencia, paginas)
@@ -2261,7 +2337,7 @@ def leer_pdf(contenido):
         evidencia['numero'].update(validacion='geometria_superindice',origen='Símbolo elevado separado del correlativo por posición y tamaño')
     elif codigo_discrepante and evidencia.get('numero'):
         evidencia['numero'].update(requiere_revision=True,validacion='sin_consenso',origen='Lecturas OCR del código sin consenso; verificar el PDF')
-    if titulo_detectado and not ficha.get('tipo'):
+    if titulo_detectado and not ficha.get('tipo') and titulo_legible(titulo_detectado.get('linea')):
         evidencia['titulo_documento'] = titulo_detectado
     return ficha, evidencia, paginas, list(dict.fromkeys(avisos))
 

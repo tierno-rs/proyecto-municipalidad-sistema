@@ -25,7 +25,7 @@ BLOQUE = 1024 * 1024
 TABLAS = ('anios_archivo','documentos','usuarios','sesiones','intentos_acceso',
           'tipos_documentales','areas','ubicaciones_fisicas','carpetas','personas',
           'documento_personas','lotes_carga','archivos_documento','procesamientos_ocr',
-          'revisiones_documento','documentos_relacionados','auditoria','carga_archivos','analisis_ia','metas_digitalizacion','expedientes','expediente_documentos','documento_metricas')
+          'revisiones_documento','documentos_relacionados','auditoria','carga_archivos','analisis_ia','documento_metricas')
 
 
 def directorio_datos():
@@ -238,13 +238,13 @@ def _verificar_zip(ruta):
             if nombre.startswith('pdf/') and huella != nombre[4:]:
                 raise ValueError('Un PDF no corresponde a su identificador.')
         datos = json.loads(z.read('base.json'))
-        opcionales = {'analisis_ia', 'metas_digitalizacion', 'expedientes', 'expediente_documentos', 'documento_metricas'}
+        # Respaldos anteriores traen tablas de secciones que ya no existen (Avance, Expedientes): se ignoran.
+        for antigua in ('metas_digitalizacion', 'expedientes', 'expediente_documentos'):
+            datos.pop(antigua, None)
+        opcionales = {'analisis_ia', 'documento_metricas'}
         if not (set(TABLAS) - opcionales <= set(datos) <= set(TABLAS)):
             raise ValueError('Las tablas no corresponden a esta versión del sistema.')
         datos.setdefault('analisis_ia',[])
-        datos.setdefault('metas_digitalizacion',[])
-        datos.setdefault('expedientes',[])
-        datos.setdefault('expediente_documentos',[])
         datos.setdefault('documento_metricas',[])
         for doc in datos['documentos']:
             if 'pdf/' + doc['id'] not in nombres:

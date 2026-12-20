@@ -6,6 +6,24 @@ import re
 from statistics import median
 
 
+def titulo_legible(linea):
+    """False para líneas que el OCR confunde con un título pero no lo son: basura de símbolos
+    («F % % * * *+(…) * + x + 2% + |»), montos en letras («… Y 00/100 SOLES») o casi sin letras."""
+    texto = ' '.join(str(linea or '').split())
+    if len(texto) < 4:
+        return False
+    if len(re.findall(r'[%*+|=~^#@<>{}\[\]]', texto)) >= 2:
+        return False
+    if re.search(r'\b\d{2}\s*/\s*100\b|\bSOLES\b|\bS/\s*\d', texto, re.I):
+        return False
+    visibles = [c for c in texto if not c.isspace()]
+    # Letras y cifras frente a símbolos sueltos: un código («N° 095-2025-MDT/GM») lleva pocos símbolos.
+    if sum(c.isalnum() for c in visibles) / len(visibles) < 0.75 or sum(c.isalpha() for c in visibles) < 4:
+        return False
+    # Palabras reales: al menos dos de tres letras o más.
+    return len(re.findall(r'[^\W\d_]{3,}', texto)) >= 2
+
+
 # La segunda línea del lema («de la Economía Peruana”», «y Consolidación…») tampoco es el título.
 LEMA = re.compile(r'^\W*(?:A[ñn]o\s+del?\b|de\s+la\s+(?:Econom[ií]a\s+Peruana|Recuperaci[oó]n\s+y)\b|y\s+Consolidaci[oó]n\b|Gesti[oó]n\s+20|C[uao]n[ae]\s+de\s+la\b|.*(?:Micaela|Bastidas|Hero[ií]na)|MUNICIPALIDAD\s+(?:DISTRITAL|PROVINCIAL)\s+DE\s+\w+\W*$)', re.I)
 
