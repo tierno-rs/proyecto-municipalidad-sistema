@@ -13,7 +13,7 @@ RUN npm run build
 # 2) Backend (FastAPI) con Tesseract.
 FROM python:3.12-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends tesseract-ocr tzdata \
+ && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-spa ca-certificates tzdata \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY backend/requirements.txt ./

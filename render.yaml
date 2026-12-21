@@ -1,0 +1,48 @@
+# Render (plan gratis): backend + pantalla en un contenedor Docker.
+# Base: TiDB Cloud (MySQL). PDF: Backblaze B2. Los secretos se escriben en el panel de Render.
+services:
+  - type: web
+    name: archivo-tamburco
+    runtime: docker
+    plan: free
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/vivo
+    autoDeploy: true
+    envVars:
+      - key: MYSQL_HOST
+        value: gateway01.us-east-1.prod.aws.tidbcloud.com
+      - key: MYSQL_PORT
+        value: "4000"
+      - key: MYSQL_DATABASE
+        value: sgd_tamburco
+      - key: MYSQL_SSL_CA
+        value: /etc/ssl/certs/ca-certificates.crt
+      - key: MYSQL_SIN_FULLTEXT
+        value: "1"
+      - key: MYSQL_USER
+        sync: false
+      - key: MYSQL_PASSWORD
+        sync: false
+      - key: ARCHIVO_S3_BUCKET
+        value: sgd-tamburco-pdf-2026
+      - key: ARCHIVO_S3_ENDPOINT
+        value: https://s3.us-east-005.backblazeb2.com
+      - key: ARCHIVO_S3_CLAVE_ID
+        sync: false
+      - key: ARCHIVO_S3_CLAVE
+        sync: false
+      - key: ARCHIVO_ORIGENES
+        value: https://proyecto-municipalidad-sistema.vercel.app,https://archivo-tamburco.onrender.com
+      - key: ARCHIVO_COOKIE_SECURE
+        value: "1"
+      - key: ARCHIVO_PROXY
+        value: "1"
+      - key: ARCHIVO_INICIALIZAR
+        value: "0"
+      - key: ARCHIVO_RESPALDO_CADA_HORAS
+        value: "0"
+      - key: ARCHIVO_TRABAJADORES_PDF
+        value: "1"
+      - key: IA_HABILITADA
+        value: "0"
