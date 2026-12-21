@@ -4,7 +4,7 @@
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "rewrites": [
-    { "source": "/api/:ruta*", "destination": "https://driving-ata-paragraph-craft.trycloudflare.com/api/:ruta*" },
+    { "source": "/api/:ruta*", "destination": "https://archivo-tamburco.onrender.com/api/:ruta*" },
     { "source": "/((?!assets/).*)", "destination": "/index.html" }
   ]
 }
