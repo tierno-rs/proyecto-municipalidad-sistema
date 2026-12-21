@@ -114,7 +114,19 @@ class MySQL:
                 valores.append(numero)
             columna = 'datos' if incluir_texto else "JSON_REMOVE(datos,'$.paginas')"
             donde = ' AND '.join(filtros)
-            if texto:
+            if texto and os.getenv('MYSQL_SIN_FULLTEXT') == '1':
+                # Bases sin MATCH…AGAINST (TiDB Cloud): mismas reglas con LIKE sobre el texto normalizado.
+                # «+palabra*» = alguna palabra que empieza así; «+2025» = la palabra exacta.
+                condiciones, terminos = [], []
+                for termino in texto.split():
+                    palabra = termino.strip('+*').replace('\\', '').replace('%', '').replace('_', r'\_')
+                    condiciones.append("CONCAT(' ',texto_busqueda,' ') LIKE %s")
+                    terminos.append('% ' + palabra + ('%' if termino.endswith('*') else ' %'))
+                sql.execute(f'SELECT {columna} AS datos, 0 AS sin_indice FROM documentos WHERE {donde} AND '
+                            + ' AND '.join(condiciones)
+                            + f' UNION ALL SELECT datos, 1 FROM documentos WHERE {donde} AND texto_busqueda IS NULL',
+                            [*valores, *terminos, *valores])
+            elif texto:
                 # UNION en lugar de OR: así MySQL sí usa el índice FULLTEXT.
                 sql.execute(f'SELECT {columna} AS datos, 0 AS sin_indice FROM documentos WHERE {donde} '
                             'AND MATCH(texto_busqueda) AGAINST (%s IN BOOLEAN MODE) '

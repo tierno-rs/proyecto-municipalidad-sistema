@@ -18,3 +18,4 @@ frontend/test-results/
 
 # Copia para migrar a la nube (datos personales y PDF)
 migracion/
+.env.nube

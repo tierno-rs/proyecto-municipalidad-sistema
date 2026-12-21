@@ -47,6 +47,8 @@ def conectar(base=True, nombre=None, streaming=False, autocommit=False):
         database=(nombre or os.getenv('MYSQL_DATABASE', 'sgd_tamburco')) if base else None,
         charset='utf8mb4', cursorclass=pymysql.cursors.SSDictCursor if streaming else pymysql.cursors.DictCursor,
         connect_timeout=8, read_timeout=30, write_timeout=30, autocommit=autocommit,
+        # Bases en la nube (Aiven y similares) exigen TLS verificado con su certificado (ca.pem).
+        ssl={'ca': os.getenv('MYSQL_SSL_CA')} if os.getenv('MYSQL_SSL_CA') else None,
     )
 
 
