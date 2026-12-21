@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8"><title>Estructura del frontend</title>
+<style>
+*{box-sizing:border-box;margin:0}
+body{background:#fff;font-family:"Segoe UI",Arial,sans-serif;padding:18px}
+.lamina{position:relative;display:grid;grid-template-columns:330px 330px 360px;gap:0;border:4px solid #111;width:1028px;background:#fff}
+.vscode{background:#1e1e1e;color:#ccc;padding:10px 0;font-size:21px;font-family:"Segoe UI",sans-serif}
+.f{padding:6px 14px;white-space:nowrap}.f.abierta{background:#04395e;color:#fff;font-weight:600}
+.i1{padding-left:34px}.gris{color:#8b8b8b}.ign{color:#6f84b8}.amarillo{color:#e2c08d}
+.f b{display:inline-block;width:30px;font-weight:700;font-size:17px}
+.engr{color:#9ca3af}.html{color:#e37933}.json{color:#cbcb41}.js{color:#f1e05a}
+.arbol{background:#eaf3fb;padding:14px 12px;border-right:1px solid #d7e3ee}
+.raiz{color:#1f5fa8;font-weight:600;font-size:14px;margin:4px 0 12px}
+.n{font-size:11.5px;color:#444;border:1px solid #cfc8b8;border-radius:5px;padding:6px 9px;margin:0 0 8px;box-shadow:0 1px 1px #0001}
+.n.i{margin-left:20px}.gen{color:#6f84b8;font-style:italic}.n.carpeta{font-size:13px;font-weight:600;padding:7px 10px}
+.beige{background:#f7f1e6}.verde{background:#e5f5e9;border-color:#9fd3ad}.lila{background:#efeafd;border-color:#c8bdf0}
+.naranja{background:#fbe8de;border-color:#f0b9a0}.azul{background:#e8effd;border-color:#b9c9f0}.verde2{background:#eaf6e4;border-color:#b6dca4}.rosa{background:#fdeaea;border-color:#f0b4b4}
+.notas{padding:14px 16px;display:flex;flex-direction:column;gap:12px;justify-content:center}
+.nota{border-radius:9px;padding:9px 12px;font-size:11.5px;color:#555;border:1px solid}
+.nota h4{font-size:13px;color:#222;font-weight:600;margin-bottom:3px}
+.roja{background:#fde2db;border:2px solid #4aa8d8;border-radius:16px;color:#e0301e;font-size:14px;padding:14px 14px;line-height:1.45}
+.beige2{background:#fbf3e6;border-color:#ead6b4}.azul2{background:#eef0fd;border-color:#c7cdf3}.verde3{background:#eaf6e8;border-color:#b6dcae}.gris2{background:#f7f5f0;border-color:#ddd6c8;line-height:1.55}
+.flechas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
+</style>
+<script>
+function flechas(pares){addEventListener('load',()=>{const L=document.querySelector('.lamina').getBoundingClientRect(),s=document.querySelector('.flechas'),notas=[...document.querySelectorAll('.nota')];
+let h='<defs><marker id="p" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#e0301e"/></marker></defs>';
+for(const[id,k]of pares){const a=document.getElementById(id).getBoundingClientRect(),b=notas[k].getBoundingClientRect();
+h+=`<line x1="${b.left-L.left}" y1="${b.top-L.top+b.height/2}" x2="${a.right-L.left+2}" y2="${a.top-L.top+a.height/2}" stroke="#e0301e" stroke-width="1.6" marker-end="url(#p)"/>`}
+s.innerHTML=h})}
+</script>
+</head>
+<body><div class="lamina">
+<div class="vscode">
+  <div class="f abierta">⌄ frontend</div>
+  <div class="f i1 ign">› dist</div>
+  <div class="f i1">› e2e</div>
+  <div class="f i1 ign">› node_modules</div>
+  <div class="f i1 ign">› playwright-report</div>
+  <div class="f i1">› public</div>
+  <div class="f i1">› src</div>
+  <div class="f i1 ign">› test-results</div>
+  <div class="f i1"><b class="engr">⚙</b> .env.example</div>
+  <div class="f i1 ign"><b class="engr">⚙</b> .env.local</div>
+  <div class="f i1"><b class="html">&lt;&gt;</b> index.html</div>
+  <div class="f i1">› <b class="json">{}</b> package.json</div>
+  <div class="f i1"><b class="js">JS</b> playwright.config.js</div>
+  <div class="f i1"><b class="js">⚡</b> vite.config.js</div>
+</div>
+
+<div class="arbol">
+  <div class="raiz">frontend/</div>
+  <div class="n beige">📄 index.html — entrada HTML principal</div>
+  <div class="n beige">⚡ vite.config.js — Vite + proxy /api → :8001</div>
+  <div class="n beige">🎭 playwright.config.js — pruebas E2E</div>
+  <div class="n beige">🔒 .env.example / .env.local — variables</div>
+  <div class="n beige">🖼 public/ — logo y escudo de Tamburco</div>
+  <div class="n beige">📦 package.json — dependencias y scripts</div>
+  <div class="n beige gen">⚙ dist/ · playwright-report/ · test-results/ — generados</div>
+  <div class="n verde carpeta">📁 src/</div>
+  <div class="n i lila" id="a-main">⚛ main.jsx — App, menú y pantallas</div>
+  <div class="n i naranja" id="a-api">🔌 api.js — llamadas al backend (fetch)</div>
+  <div class="n i azul" id="a-cuenta">🔑 Cuenta.jsx — Login, cambiar clave</div>
+  <div class="n i verde2" id="a-mod">📦 Gestion · Operaciones · Inteligencia</div>
+  <div class="n i verde2">👤 Perfil · Notificaciones</div>
+  <div class="n i rosa" id="a-comp">🧩 Icono · NombreDocumento · ProteccionInterfaz</div>
+  <div class="n i beige">🔤 texto.js — formato de textos</div>
+  <div class="n i beige">🎨 estilos.css — diseño único</div>
+  <div class="n verde carpeta">📁 e2e/</div>
+  <div class="n i beige">🧪 sistema.spec.js — 9 pruebas de punta a punta</div>
+</div>
+
+<div class="notas">
+  <div class="nota roja">Componentes reutilizables — Icono, NombreDocumento, ProteccionInterfaz (evita pantalla en blanco ante errores)</div>
+  <div class="nota beige2"><h4>Pantallas principales (main.jsx)</h4>Inicio y búsqueda, Carga y revisión, Pendientes, Visor de PDF, Carpetas por año, Registros</div>
+  <div class="nota azul2"><h4>Acceso y seguridad</h4>Login, recuperación y cambio de contraseña; sesión con cookie segura</div>
+  <div class="nota verde3"><h4>Capa de acceso a datos</h4>api.js: mensajes de error en español, descarga de PDF, imágenes y Excel</div>
+  <div class="nota verde3"><h4>Módulos del sistema</h4>Gestion → usuarios e historial<br>Operaciones → papelera y ubicación física<br>Inteligencia → consultar con IA<br>Perfil · Notificaciones</div>
+  <div class="nota gris2"><h4>Tecnologías del proyecto</h4>⚛ React 19 + Vite 6 · CSS propio<br>🔤 Instrument Sans · Material Symbols<br>🎭 Playwright (pruebas E2E)<br>🔗 Backend FastAPI en el puerto 8001</div>
+</div>
+<svg class="flechas"></svg>
+</div>
+<script>flechas([['a-comp',0],['a-main',1],['a-cuenta',2],['a-api',3],['a-mod',4]]);</script>
+</body></html>
