@@ -11,6 +11,8 @@ from threading import Lock, RLock
 ESCRITURA = RLock()
 from pymysql import MySQLError
 
+import almacen_pdf
+
 from pymysql.err import IntegrityError
 from fastapi import HTTPException
 
@@ -171,6 +173,7 @@ class MySQL:
             ruta.replace(self.pdf_local / clave)
         finally:
             ruta.unlink(missing_ok=True)
+        almacen_pdf.subir(clave)
         try:
             with ESCRITURA, conexion() as sql:
                 self.reservar_codigo(sql, doc)
@@ -208,10 +211,10 @@ class MySQL:
     def pdf(self, clave):
         if not re.fullmatch(r'[a-f0-9]{64}', clave):
             raise PDFNoEncontrado('Identificador de PDF inválido.')
-        try:
-            return (self.pdf_local / clave).read_bytes()
-        except FileNotFoundError as error:
-            raise PDFNoEncontrado(clave) from error
+        ruta = almacen_pdf.local(clave)
+        if not ruta:
+            raise PDFNoEncontrado(clave)
+        return ruta.read_bytes()
 
     def existe_codigo(self, ficha, excluir=''):
         """Mismo criterio que reservar_codigo (número sin ceros a la izquierda, siglas sin puntuación),

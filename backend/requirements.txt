@@ -9,3 +9,4 @@ python-dotenv>=1,<2
 cryptography>=42
 # Cliente HTTP que usa fastapi.testclient en las pruebas automáticas.
 httpx>=0.27,<1
+boto3>=1.34,<2

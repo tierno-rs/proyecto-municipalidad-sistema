@@ -1,4 +1,5 @@
 """Papelera, reportes de documentos y ubicación física en bloque del archivo municipal."""
+import almacen_pdf
 import csv
 import io
 import json
@@ -43,8 +44,8 @@ def restaurar(clave: str, usuario: Usuario):
         fila = sql.fetchone()
         if not fila or fila['estado'] != 'eliminado':
             raise HTTPException(409, 'El documento ya no está en la papelera.')
-        original = Path(os.getenv('ARCHIVO_DATA', Path(__file__).parent / 'data')) / 'pdf' / clave
-        if not original.is_file() or hashlib.sha256(original.read_bytes()).hexdigest() != clave:
+        original = almacen_pdf.local(clave)
+        if not original or hashlib.sha256(original.read_bytes()).hexdigest() != clave:
             raise HTTPException(409, 'El PDF original no está disponible o su integridad no es correcta. Recupera el archivo desde un respaldo.')
         doc = json.loads(fila['datos'])
         doc.update(estado='pendiente', version=doc.get('version', 0)+1)
@@ -61,8 +62,8 @@ def previsualizar_papelera(clave: str, usuario: Usuario):
         sql.execute("SELECT id FROM documentos WHERE id=%s AND estado='eliminado'", (clave,))
         if not sql.fetchone():
             raise HTTPException(404, 'El documento no está en la papelera.')
-        ruta = Path(os.getenv('ARCHIVO_DATA', Path(__file__).parent / 'data')) / 'pdf' / clave
-        if not ruta.is_file():
+        ruta = almacen_pdf.local(clave)
+        if not ruta:
             raise HTTPException(404, 'El PDF original no está disponible.')
         auditar(sql, usuario['uid'], 'ver_pdf_papelera', 'documentos', clave, documento=clave)
     return FileResponse(ruta, media_type='application/pdf', headers={'Content-Disposition':'inline; filename="documento-papelera.pdf"'})

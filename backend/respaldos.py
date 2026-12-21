@@ -1,4 +1,5 @@
 """Respaldo verificable y restauración aislada. No necesita Firebase ni servicios externos."""
+import almacen_pdf
 import argparse
 import hashlib
 import json
@@ -163,7 +164,10 @@ def crear_respaldo():
                         clave = doc['id']
                         if not re.fullmatch('[a-f0-9]{64}', clave):
                             raise ValueError('Identificador de PDF inválido.')
-                        contenido = (directorio_datos() / 'pdf' / clave).read_bytes()
+                        ruta_pdf = almacen_pdf.local(clave)
+                        if not ruta_pdf:
+                            raise ValueError('Falta un PDF. No se generó un respaldo incompleto.')
+                        contenido = ruta_pdf.read_bytes()
                         if hashlib.sha256(contenido).hexdigest() != clave:
                             raise ValueError('Un PDF no coincide con su huella. No se generó un respaldo incompleto.')
                         agregar('pdf/' + clave, contenido)
